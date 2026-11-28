@@ -14,9 +14,10 @@ import {
   getEmailDeliveryConfig,
   getEmailSenderConfig,
   getMcpSettings,
+  resolveReceiveDomain,
   selectedSenderAddress,
 } from '../settings';
-import { latestReceivingAddress, mailDomainFromAddress } from '../api/settings';
+import { mailDomainFromAddress } from '../api/settings';
 import type { EmailRecord, Env, SentEmailRecord } from '../types';
 
 const PREFIX_SUGGESTION_LIMIT = 100;
@@ -129,27 +130,27 @@ export type ServiceError<Code extends string = string> = {
 export async function listKnownPrefixes(db: D1Database): Promise<string[]> {
   const rows = await db.prepare(`
     SELECT prefix FROM (
-      SELECT lower(to_prefix) AS prefix, MAX(created_at) AS seen_at
+      SELECT lower(to_prefix) AS prefix, MAX(replace(created_at, ' ', 'T')) AS seen_at
       FROM emails
       WHERE to_prefix <> ''
       GROUP BY lower(to_prefix)
       UNION ALL
-      SELECT lower(from_prefix) AS prefix, MAX(created_at) AS seen_at
+      SELECT lower(from_prefix) AS prefix, MAX(replace(created_at, ' ', 'T')) AS seen_at
       FROM sent_emails
       WHERE from_prefix <> ''
       GROUP BY lower(from_prefix)
       UNION ALL
-      SELECT lower(prefix) AS prefix, MAX(created_at) AS seen_at
+      SELECT lower(prefix) AS prefix, MAX(replace(created_at, ' ', 'T')) AS seen_at
       FROM forward_rules
       WHERE prefix <> '*' AND prefix <> ''
       GROUP BY lower(prefix)
       UNION ALL
-      SELECT lower(prefix) AS prefix, MAX(created_at) AS seen_at
+      SELECT lower(prefix) AS prefix, MAX(replace(created_at, ' ', 'T')) AS seen_at
       FROM tg_rules
       WHERE prefix <> '*' AND prefix <> ''
       GROUP BY lower(prefix)
       UNION ALL
-      SELECT lower(prefix) AS prefix, MAX(created_at) AS seen_at
+      SELECT lower(prefix) AS prefix, MAX(replace(created_at, ' ', 'T')) AS seen_at
       FROM bark_rules
       WHERE prefix <> '*' AND prefix <> ''
       GROUP BY lower(prefix)
@@ -242,16 +243,15 @@ export async function getMailboxInfoForPrincipal(
   env: Env,
   principal: Principal,
 ): Promise<MailboxInfo> {
-  const [senderConfig, deliveryConfig, latestToAddr, prefixes, latestEmailId, quota] = await Promise.all([
+  const [senderConfig, deliveryConfig, receiveDomain, prefixes, latestEmailId, quota] = await Promise.all([
     getEmailSenderConfig(env.DB, env.EMAIL_FROM_ADDRESS),
     getEmailDeliveryConfig(env.DB),
-    latestReceivingAddress(env.DB),
+    resolveReceiveDomain(env.DB),
     listKnownPrefixesForPrincipal(env.DB, principal),
     getLatestEmailId(env.DB),
     getSendQuotaSnapshot(env.DB, principal),
   ]);
 
-  const receiveDomain = mailDomainFromAddress(latestToAddr);
   const sendDomain = mailDomainFromAddress(selectedSenderAddress(senderConfig)) || receiveDomain;
   const configured = deliveryConfig.provider === 'resend'
     ? Boolean(deliveryConfig.resend_api_key)
@@ -413,8 +413,9 @@ export async function listEmailsForPrincipal(
   const sql = `
     SELECT
       id, from_addr, envelope_from, to_addr, to_prefix, subject, is_read, created_at,
-      substr(COALESCE(text_body, ''), 1, 8192) AS text_preview,
-      substr(COALESCE(html_body, ''), 1, 16384) AS html_preview
+      COALESCE(snippet, '') AS snippet,
+      CASE WHEN COALESCE(snippet, '') <> '' THEN '' ELSE substr(COALESCE(text_body, ''), 1, 8192) END AS text_preview,
+      CASE WHEN COALESCE(snippet, '') <> '' THEN '' ELSE substr(COALESCE(html_body, ''), 1, 16384) END AS html_preview
     FROM emails${where}
     ORDER BY id DESC
     LIMIT ?
@@ -430,11 +431,15 @@ export async function listEmailsForPrincipal(
   const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
 
   const emails: AgentEmailSummary[] = pageRows.map((row) => {
-    const rawText = typeof row.text_preview === 'string' ? row.text_preview : '';
-    const rawHtml = typeof row.html_preview === 'string' ? row.html_preview : '';
+    const storedSnippet = typeof row.snippet === 'string' ? row.snippet.trim() : '';
     const subject = typeof row.subject === 'string' ? row.subject : '';
-    const clean = extractCleanEmailText({ text_body: rawText, html_body: rawHtml, subject });
-    const snippet = summarizeEmailText(clean, 140).replace(/\s+/g, ' ').trim();
+    let snippet = storedSnippet;
+    if (!snippet) {
+      const rawText = typeof row.text_preview === 'string' ? row.text_preview : '';
+      const rawHtml = typeof row.html_preview === 'string' ? stripLargeDataUris(row.html_preview) : '';
+      const clean = extractCleanEmailText({ text_body: rawText, html_body: rawHtml, subject });
+      snippet = summarizeEmailText(clean, 140).replace(/\s+/g, ' ').trim();
+    }
     return {
       id: Number(row.id),
       from_addr: String(row.from_addr ?? ''),
@@ -487,7 +492,7 @@ export async function getEmailForPrincipal(
   );
   const offset = Math.max(0, Math.floor(options.offset ?? 0));
 
-  const boundedHtml = row.html_body ? row.html_body.slice(0, MAX_HTML_CLEAN_SLICE) : '';
+  const boundedHtml = row.html_body ? stripLargeDataUris(row.html_body).slice(0, MAX_HTML_CLEAN_SLICE) : '';
   const cleanText = extractCleanEmailText({
     text_body: row.text_body,
     html_body: boundedHtml,
@@ -673,9 +678,10 @@ export async function waitForEmailForPrincipal(
     }>();
 
     if (hit) {
+      const strippedHtml = stripLargeDataUris(hit.html_body || '');
       const cleanText = extractCleanEmailText({
         text_body: hit.text_body,
-        html_body: hit.html_body,
+        html_body: strippedHtml,
         subject: hit.subject,
       });
       return {
@@ -693,7 +699,7 @@ export async function waitForEmailForPrincipal(
           untrusted: {
             subject: hit.subject,
             summary_text: summarizeEmailText(cleanText, WAIT_SUMMARY_MAX_CHARS),
-            links: extractLinks(cleanText, hit.html_body),
+            links: extractLinks(cleanText, strippedHtml),
             code_candidates: extractCodeCandidates(hit.subject, cleanText),
           },
         },
@@ -769,6 +775,11 @@ export async function listSentEmailsForPrincipal(
   const nextBeforeId = hasMore && pageRows.length > 0 ? pageRows[pageRows.length - 1].id : null;
 
   return { ok: true, emails: pageRows, has_more: hasMore, next_before_id: nextBeforeId };
+}
+
+function stripLargeDataUris(html: string): string {
+  if (!html || !html.includes('data:')) return html;
+  return html.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{256,}/gi, 'data:image/gif;base64,');
 }
 
 function escapeLike(value: string): string {

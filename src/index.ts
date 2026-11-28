@@ -11,6 +11,7 @@ import { setupRoutes } from './api/setup';
 import { outboundRoutes } from './api/outbound';
 import { mcpAdminRoutes } from './api/mcp-admin';
 import { mcpRoutes } from './mcp/handler';
+import { handleScheduled } from './scheduled';
 import type { Env } from './types';
 
 type AppBindings = { Bindings: Env };
@@ -59,4 +60,5 @@ export default {
     return app.fetch(request, env, ctx);
   },
   email: handleEmail,
+  scheduled: handleScheduled,
 };

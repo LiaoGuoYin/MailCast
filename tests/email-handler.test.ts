@@ -15,7 +15,8 @@ vi.mock('../src/telegram/notify', async (importOriginal) => ({
   sendTgNotification: mocks.sendTgNotification,
 }));
 vi.mock('../src/ai/extract', () => ({ analyzeEmailWithAI: mocks.analyzeEmailWithAI }));
-vi.mock('../src/settings', () => ({
+vi.mock('../src/settings', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/settings')>(),
   getAiConfig: mocks.getAiConfig,
   getEmailDeliveryConfig: mocks.getEmailDeliveryConfig,
   getEmailSenderAddress: mocks.getEmailSenderAddress,
@@ -102,10 +103,11 @@ describe('incoming email downstream tracking', () => {
     const outcomes = statements
       .filter(({ query }) => query.includes('UPDATE email_downstreams'))
       .map(({ args }) => [args[0], args[3], args[4]]);
-    expect(outcomes).toEqual([
+    expect(outcomes).toHaveLength(2);
+    expect(outcomes).toEqual(expect.arrayContaining([
       ['failed', 41, 1],
       ['success', 42, 1],
-    ]);
+    ]));
     expect(statements.some(({ query, args }) => (
       query.includes('UPDATE emails SET downstream_recorded = 1') && args[0] === 12
     ))).toBe(true);
@@ -122,5 +124,100 @@ describe('incoming email downstream tracking', () => {
       code: null,
       summary: null,
     });
+  });
+
+  it('skips downstream rules when X-MailCast-Forwarded matches own identity, but ignores external spoofing', async () => {
+    mocks.parseEmail.mockResolvedValueOnce({
+      from_addr: 'forwarder@example.com',
+      envelope_from: 'forwarder@example.com',
+      to_addr: 'alerts@example.com',
+      to_prefix: 'alerts',
+      subject: 'Fwd: Loop',
+      text_body: 'Body',
+      html_body: '',
+      body_truncated: 0,
+      raw_body: '',
+      raw_truncated: 0,
+      has_mailcast_forwarded_header: true,
+      is_auto_submitted: false,
+    });
+
+    const queries: string[] = [];
+    const db = {
+      prepare: vi.fn((query: string) => {
+        queries.push(query);
+        return {
+          bind: () => ({
+            first: vi.fn().mockResolvedValue(null),
+            run: vi.fn().mockResolvedValue({ meta: { last_row_id: 99, changes: 1 } }),
+            all: vi.fn().mockResolvedValue({ results: [] }),
+          }),
+        };
+      }),
+    };
+    const ctx = { waitUntil: vi.fn() };
+    await handleEmail({ forward: vi.fn() } as never, { DB: db } as never, ctx as never);
+
+    expect(queries.some((q) => q.includes('INSERT INTO email_downstreams'))).toBe(false);
+    expect(ctx.waitUntil).not.toHaveBeenCalled();
+
+    // External sender spoofing X-MailCast-Forwarded must NOT bypass Telegram alerts
+    mocks.parseEmail.mockResolvedValueOnce({
+      from_addr: 'attacker@evil.org',
+      envelope_from: 'attacker@evil.org',
+      to_addr: 'alerts@example.com',
+      to_prefix: 'alerts',
+      subject: 'Spoofed header',
+      text_body: 'Important security notice',
+      html_body: '',
+      body_truncated: 0,
+      raw_body: '',
+      raw_truncated: 0,
+      has_mailcast_forwarded_header: true,
+      is_auto_submitted: false,
+    });
+    const spoofQueries: string[] = [];
+    const spoofDb = {
+      prepare: vi.fn((query: string) => {
+        spoofQueries.push(query);
+        return {
+          bind: () => ({
+            first: vi.fn().mockResolvedValue(null),
+            run: vi.fn().mockResolvedValue({ meta: { last_row_id: 100, changes: 1 } }),
+            all: vi.fn().mockResolvedValue(query.includes('tg_rules')
+              ? { results: [{ id: 8, prefix: 'alerts', chat_id: '-100123', bot_id: 5, bot_name: 'Bot', bot_token: 'tok' }] }
+              : { results: [] }),
+          }),
+        };
+      }),
+    };
+    const spoofBg: Promise<unknown>[] = [];
+    await handleEmail(
+      { forward: vi.fn() } as never,
+      { DB: spoofDb } as never,
+      { waitUntil: (p: Promise<unknown>) => spoofBg.push(p) } as never,
+    );
+    await Promise.all(spoofBg);
+    expect(spoofQueries.some((q) => q.includes('INSERT INTO email_downstreams'))).toBe(true);
+    expect(mocks.sendTgNotification).toHaveBeenCalledOnce();
+  });
+
+  it('falls back to emergency forward address if D1 storage is completely unavailable', async () => {
+    const db = {
+      prepare: vi.fn(() => ({
+        bind: () => ({
+          run: vi.fn().mockRejectedValue(new Error('D1 quota exceeded')),
+        }),
+      })),
+    };
+    const forward = vi.fn().mockResolvedValue(undefined);
+    const ctx = { waitUntil: vi.fn() };
+
+    await handleEmail(
+      { forward } as never,
+      { DB: db, FALLBACK_EMAIL_ADDRESS: 'emergency@example.net' } as never,
+      ctx as never,
+    );
+    expect(forward).toHaveBeenCalledWith('emergency@example.net');
   });
 });

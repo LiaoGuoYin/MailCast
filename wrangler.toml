@@ -32,3 +32,6 @@ binding = "AI"
 [[d1_databases]]
 binding = "DB"
 migrations_dir = "migrations"
+
+[triggers]
+crons = ["*/15 * * * *"]

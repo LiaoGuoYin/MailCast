@@ -49,7 +49,7 @@ describe('outbound email providers', () => {
     ));
     const provider = new ResendOutboundEmailProvider('re_test_key', fetcher);
 
-    await expect(provider.send(message)).resolves.toEqual({
+    await expect(provider.send({ ...message, idempotencyKey: 'mc:1:req-42' })).resolves.toEqual({
       messageId: 'resend-message-id',
     });
     expect(fetcher).toHaveBeenCalledOnce();
@@ -59,6 +59,7 @@ describe('outbound email providers', () => {
       Authorization: 'Bearer re_test_key',
       'Content-Type': 'application/json',
       'User-Agent': 'MailCast/0.1.0',
+      'Idempotency-Key': 'mc:1:req-42',
     });
     expect(JSON.parse(init.body)).toEqual({
       from: 'MailCast <forwarder@example.com>',

@@ -18,9 +18,10 @@ import {
 import { buildReplyHeaders, parseReplyMetadata, replySubject } from '../email/reply';
 import {
   getEmailSenderConfig,
+  resolveReceiveDomain,
   selectedSenderAddress,
 } from '../settings';
-import { latestReceivingAddress, mailDomainFromAddress } from '../api/settings';
+import { mailDomainFromAddress } from '../api/settings';
 import type { EmailProvider, Env, SentEmailRecord } from '../types';
 import { getSendQuotaSnapshot } from './mail-query';
 
@@ -362,11 +363,11 @@ export async function sendComposedForPrincipal(
     };
   }
 
-  const [senderConfig, latestToAddr] = await Promise.all([
+  const [senderConfig, resolvedReceiveDomain] = await Promise.all([
     getEmailSenderConfig(env.DB, env.EMAIL_FROM_ADDRESS),
-    replyEmail ? Promise.resolve(replyEmail.to_addr) : latestReceivingAddress(env.DB),
+    replyEmail ? Promise.resolve(mailDomainFromAddress(replyEmail.to_addr)) : resolveReceiveDomain(env.DB),
   ]);
-  const receiveDomain = mailDomainFromAddress(replyEmail ? replyEmail.to_addr : latestToAddr);
+  const receiveDomain = resolvedReceiveDomain;
   const sendDomain = mailDomainFromAddress(selectedSenderAddress(senderConfig)) || receiveDomain;
   if (!sendDomain) {
     return {
@@ -396,6 +397,10 @@ export async function sendComposedForPrincipal(
     }
     : {};
 
+  const providerIdempotencyKey = idempotencyKey
+    ? `mc:${principal.kind === 'agent' ? principal.tokenId : 'admin'}:${idempotencyKey}`
+    : undefined;
+
   try {
     const result = await sendComposedEmail(provider, {
       prefix,
@@ -405,6 +410,7 @@ export async function sendComposedForPrincipal(
       subject,
       text,
       headers,
+      ...(providerIdempotencyKey ? { idempotencyKey: providerIdempotencyKey } : {}),
     });
     const sent = await recordSentEmail(env.DB, {
       from_prefix: prefix,

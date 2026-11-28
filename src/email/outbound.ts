@@ -1,12 +1,20 @@
 import { getEmailDeliveryConfig } from '../settings';
+import { APP_VERSION } from '../version';
 import { errorDescription, errorProperty } from './errors';
 import type { EmailProvider, Env } from '../types';
 import { buildForwardedEmail, validateEmailAddress } from './forward';
 import type { DeliveryEmail } from './downstream';
 
 const RESEND_ENDPOINT = 'https://api.resend.com/emails';
-const USER_AGENT = 'MailCast/0.1.0';
+const USER_AGENT = `MailCast/${APP_VERSION}`;
+const OUTBOUND_TIMEOUT_MS = 12_000;
 const SENDER_PREFIX_RE = /^[a-z0-9](?:[a-z0-9._+-]{0,62}[a-z0-9])?$/;
+
+export interface OutboundAttachment {
+  filename: string;
+  content_base64: string;
+  content_type?: string;
+}
 
 export interface OutboundEmailMessage {
   from: string;
@@ -18,6 +26,8 @@ export interface OutboundEmailMessage {
   text: string;
   html?: string;
   headers?: Record<string, string>;
+  attachments?: OutboundAttachment[];
+  idempotencyKey?: string;
 }
 
 function sanitizeDisplayName(value: string): string {
@@ -62,6 +72,7 @@ export interface OutboundEmailResult {
 
 export interface OutboundEmailProvider {
   readonly name: EmailProvider;
+  readonly supportsAttachments?: boolean;
   send(message: OutboundEmailMessage): Promise<OutboundEmailResult>;
 }
 
@@ -88,6 +99,7 @@ export class OutboundEmailError extends Error {
 
 export class ResendOutboundEmailProvider implements OutboundEmailProvider {
   readonly name = 'resend' as const;
+  readonly supportsAttachments = true;
 
   constructor(
     private readonly apiKey: string,
@@ -99,6 +111,7 @@ export class ResendOutboundEmailProvider implements OutboundEmailProvider {
     const displayName = resolveDisplayName(message.fromName);
     const fromHeader = displayName ? `${displayName} <${message.from}>` : message.from;
     const hasHeaders = Boolean(message.headers && Object.keys(message.headers).length > 0);
+    const hasAttachments = Boolean(message.attachments && message.attachments.length > 0);
     let response: Response;
     try {
       response = await this.fetcher(RESEND_ENDPOINT, {
@@ -107,7 +120,9 @@ export class ResendOutboundEmailProvider implements OutboundEmailProvider {
           Authorization: `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json',
           'User-Agent': USER_AGENT,
+          ...(message.idempotencyKey ? { 'Idempotency-Key': message.idempotencyKey } : {}),
         },
+        signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
         body: JSON.stringify({
           from: fromHeader,
           to: message.to,
@@ -116,6 +131,13 @@ export class ResendOutboundEmailProvider implements OutboundEmailProvider {
           text: message.text,
           ...(message.html !== undefined ? { html: message.html } : {}),
           ...(hasHeaders ? { headers: message.headers } : {}),
+          ...(hasAttachments ? {
+            attachments: message.attachments!.map((att) => ({
+              filename: att.filename,
+              content: att.content_base64,
+              ...(att.content_type ? { content_type: att.content_type } : {}),
+            })),
+          } : {}),
         }),
       });
     } catch (error) {
@@ -224,11 +246,18 @@ export async function sendForwardedEmail(
   fromAddress: string,
   email: DeliveryEmail,
   target: string,
+  attachments?: OutboundAttachment[],
 ): Promise<string> {
   const problem = validateEmailAddress(target);
   if (problem) throw new Error(problem);
 
-  const forwarded = buildForwardedEmail(email);
+  const forwardAttachments = provider.supportsAttachments && attachments?.length
+    ? attachments
+    : undefined;
+  const forwarded = buildForwardedEmail({
+    ...email,
+    attachments_forwarded: Boolean(forwardAttachments),
+  });
   const replyTo = validateEmailAddress(email.from_addr) === null
     ? email.from_addr
     : undefined;
@@ -239,6 +268,11 @@ export async function sendForwardedEmail(
     subject: forwarded.subject,
     text: forwarded.text,
     html: forwarded.html,
+    headers: {
+      'X-MailCast-Forwarded': '1',
+      'Auto-Submitted': 'auto-forwarded',
+    },
+    ...(forwardAttachments ? { attachments: forwardAttachments } : {}),
   });
   return result.messageId;
 }
@@ -253,6 +287,7 @@ export async function sendComposedEmail(
     subject: string;
     text: string;
     headers?: Record<string, string>;
+    idempotencyKey?: string;
   },
 ): Promise<{ messageId: string; from: string; replyTo: string }> {
   const { from, replyTo } = buildComposedAddresses(
@@ -268,6 +303,7 @@ export async function sendComposedEmail(
     subject: input.subject,
     text: input.text,
     ...(input.headers ? { headers: input.headers } : {}),
+    ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
   });
   return {
     messageId: result.messageId,

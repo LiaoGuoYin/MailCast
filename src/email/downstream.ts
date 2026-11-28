@@ -20,6 +20,8 @@ const MAX_ERROR_LENGTH = 1000;
 
 export interface DeliveryEmail extends ForwardSource {
   id: number;
+  ai_code?: string;
+  ai_summary?: string;
 }
 
 export interface DownstreamErrorDetails {
@@ -154,18 +156,30 @@ export async function deliverStoredDownstream(
   }
 
   const cleanBody = extractCleanEmailText(email);
-  let analysis: EmailAiAnalysis = { code: null, summary: null };
-  try {
-    const aiConfig = await getAiConfig(env.DB);
-    analysis = await analyzeEmailWithAI(env, aiConfig, email.subject, cleanBody);
-  } catch (error) {
-    const details = downstreamErrorDetails(error);
-    console.error(JSON.stringify({
-      message: `AI email analysis failed before manual ${downstream.channel} retry`,
-      email_id: email.id,
-      code: details.code,
-      error: details.description,
-    }));
+  let analysis: EmailAiAnalysis = {
+    code: email.ai_code?.trim() || null,
+    summary: email.ai_summary?.trim() || null,
+  };
+  if (!analysis.code && !analysis.summary) {
+    try {
+      const aiConfig = await getAiConfig(env.DB);
+      if (aiConfig && aiConfig.provider !== 'none') {
+        analysis = await analyzeEmailWithAI(env, aiConfig, email.subject, cleanBody);
+        if (analysis.code || analysis.summary) {
+          await env.DB.prepare(
+            'UPDATE emails SET ai_code = ?, ai_summary = ? WHERE id = ?',
+          ).bind(analysis.code ?? '', analysis.summary ?? '', email.id).run().catch(() => undefined);
+        }
+      }
+    } catch (error) {
+      const details = downstreamErrorDetails(error);
+      console.error(JSON.stringify({
+        message: `AI email analysis failed before manual ${downstream.channel} retry`,
+        email_id: email.id,
+        code: details.code,
+        error: details.description,
+      }));
+    }
   }
   if (downstream.channel === 'telegram') {
     const bot = await resolveTelegramDeliveryBot(env, downstream.telegram_bot_id);

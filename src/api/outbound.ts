@@ -3,24 +3,24 @@ import { requestIp } from '../audit';
 import {
   getEmailDeliveryConfig,
   getEmailSenderConfig,
+  resolveReceiveDomain,
   selectedSenderAddress,
 } from '../settings';
 import { sendComposedForPrincipal } from '../services/compose';
 import { listKnownPrefixes, listSentEmailsForPrincipal } from '../services/mail-query';
 import type { Env } from '../types';
-import { latestReceivingAddress, mailDomainFromAddress } from './settings';
+import { mailDomainFromAddress } from './settings';
 
 export const outboundRoutes = new Hono<{ Bindings: Env }>();
 
 outboundRoutes.get('/context', async (c) => {
-  const [senderConfig, deliveryConfig, latestToAddr, prefixes] = await Promise.all([
+  const [senderConfig, deliveryConfig, receiveDomain, prefixes] = await Promise.all([
     getEmailSenderConfig(c.env.DB, c.env.EMAIL_FROM_ADDRESS),
     getEmailDeliveryConfig(c.env.DB),
-    latestReceivingAddress(c.env.DB),
+    resolveReceiveDomain(c.env.DB),
     listKnownPrefixes(c.env.DB),
   ]);
 
-  const receiveDomain = mailDomainFromAddress(latestToAddr);
   const sendDomain = mailDomainFromAddress(selectedSenderAddress(senderConfig)) || receiveDomain;
   const configured = deliveryConfig.provider === 'resend'
     ? Boolean(deliveryConfig.resend_api_key)

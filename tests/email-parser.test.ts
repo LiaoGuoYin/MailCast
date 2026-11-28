@@ -3,6 +3,7 @@ import {
   HTML_BODY_LIMIT_BYTES,
   RAW_BODY_LIMIT_BYTES,
   TEXT_BODY_LIMIT_BYTES,
+  applyInlineCidImages,
   parseRawEmail,
   truncateUtf8,
 } from '../src/email/parser';
@@ -97,5 +98,59 @@ describe('email parser', () => {
 
     expect(new TextEncoder().encode(parsed.raw_body).byteLength).toBe(RAW_BODY_LIMIT_BYTES);
     expect(parsed.raw_truncated).toBe(1);
+  });
+
+  it('extracts attachment metadata, inlines small CID images, and detects loop/bounce headers', async () => {
+    const raw = [
+      'From: Billing <billing@example.com>',
+      'To: receipts@example.com',
+      'Subject: Your Invoice',
+      'Auto-Submitted: auto-generated',
+      'MIME-Version: 1.0',
+      'Content-Type: multipart/mixed; boundary="mix"',
+      '',
+      '--mix',
+      'Content-Type: text/html; charset=utf-8',
+      '',
+      '<p>Logo: <img src="cid:logo-1"></p>',
+      '--mix',
+      'Content-Type: image/png; name="logo.png"',
+      'Content-Disposition: inline; filename="logo.png"',
+      'Content-ID: <logo-1>',
+      'Content-Transfer-Encoding: base64',
+      '',
+      'iVBORw0KGgo=',
+      '--mix',
+      'Content-Type: application/pdf; name="invoice.pdf"',
+      'Content-Disposition: attachment; filename="invoice.pdf"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      'JVBERi0xLjQK',
+      '--mix--',
+    ].join('\r\n');
+
+    const parsed = await parseRawEmail(raw, 'billing@example.com', 'receipts@example.com');
+    // Stored html_body keeps cid: intact for compact MCP slicing; applyInlineCidImages resolves it for admin preview.
+    expect(parsed.html_body).toContain('src="cid:logo-1"');
+    expect(applyInlineCidImages(parsed.html_body, parsed.inline_cid_json)).toContain(
+      'src="data:image/png;base64,iVBORw0KGgo="',
+    );
+    expect(parsed.attachment_count).toBe(1);
+    expect(parsed.attachments[0]).toMatchObject({
+      filename: 'invoice.pdf',
+      mime_type: 'application/pdf',
+      disposition: 'attachment',
+    });
+    expect(parsed.forward_attachments).toHaveLength(1);
+    expect(parsed.is_auto_submitted).toBe(true);
+    expect(parsed.has_mailcast_forwarded_header).toBe(false);
+
+    const looped = await parseRawEmail(
+      'From: a@example.com\r\nX-MailCast-Forwarded: 1\r\nSubject: Loop\r\n\r\nBody',
+      'a@example.com',
+      'b@example.com',
+    );
+    expect(looped.has_mailcast_forwarded_header).toBe(true);
+    expect(looped.is_auto_submitted).toBe(false);
   });
 });
