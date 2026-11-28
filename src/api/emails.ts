@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
-import type { EmailDownstream, Env, EmailRecord, SentEmailRecord } from '../types';
+import type { EmailAttachmentMeta, EmailDownstream, Env, EmailRecord, SentEmailRecord } from '../types';
 import { extractCleanEmailText, summarizeEmailText } from '../email/text';
+import { applyInlineCidImages } from '../email/parser';
 import {
   emailSendErrorPayload,
   validateEmailAddress,
@@ -25,12 +26,16 @@ export const emailRoutes = new Hono<{ Bindings: Env }>();
 
 export interface EmailDetail extends Omit<
   EmailRecord,
-  'body_truncated' | 'raw_truncated' | 'downstream_recorded' | 'is_read'
+  'body_truncated' | 'raw_truncated' | 'downstream_recorded' | 'is_read' | 'attachments_json'
 > {
   body_truncated: boolean;
   raw_truncated: boolean;
   downstream_recorded: boolean;
   is_read: boolean;
+  ai_code: string;
+  ai_summary: string;
+  attachment_count: number;
+  attachments: EmailAttachmentMeta[];
 }
 
 interface DownstreamListRow extends EmailDownstream {
@@ -67,13 +72,29 @@ async function fetchEmailById(db: D1Database, id: string): Promise<EmailRecord |
     SELECT
       id, from_addr, envelope_from, to_addr, to_prefix, subject,
       text_body, html_body, body_truncated, raw_body, raw_truncated,
-      downstream_recorded, is_read, created_at
+      downstream_recorded, is_read, snippet, ai_code, ai_summary,
+      attachment_count, attachments_json, inline_cid_json, created_at
     FROM emails
     WHERE id = ?
   `).bind(id).first<EmailRecord>();
 }
 
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function parseAttachmentsJson(raw: string | undefined): EmailAttachmentMeta[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as EmailAttachmentMeta[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function normalizeEmailDetail(email: EmailRecord): EmailDetail {
+  const attachments = parseAttachmentsJson(email.attachments_json);
   return {
     id: email.id,
     from_addr: email.from_addr,
@@ -82,12 +103,17 @@ export function normalizeEmailDetail(email: EmailRecord): EmailDetail {
     to_prefix: email.to_prefix,
     subject: email.subject,
     text_body: email.text_body,
-    html_body: email.html_body,
+    html_body: applyInlineCidImages(email.html_body, email.inline_cid_json),
     body_truncated: Boolean(email.body_truncated),
     raw_body: email.raw_body,
     raw_truncated: Boolean(email.raw_truncated),
     downstream_recorded: Boolean(email.downstream_recorded),
     is_read: Boolean(email.is_read),
+    snippet: email.snippet ?? '',
+    ai_code: email.ai_code ?? '',
+    ai_summary: email.ai_summary ?? '',
+    attachment_count: Math.max(Number(email.attachment_count) || 0, attachments.length),
+    attachments,
     created_at: email.created_at,
   };
 }
@@ -95,7 +121,8 @@ export function normalizeEmailDetail(email: EmailRecord): EmailDetail {
 emailRoutes.get('/', async (c) => {
   const page = Math.max(1, Number(c.req.query('page')) || 1);
   const limit = Math.min(100, Math.max(1, Number(c.req.query('limit')) || 20));
-  const prefix = c.req.query('prefix');
+  const prefix = (c.req.query('prefix') ?? '').trim().toLowerCase();
+  const searchQuery = (c.req.query('q') ?? '').trim().slice(0, 120);
   const unreadOnly = c.req.query('unread') === '1' || c.req.query('unread') === 'true';
   const offset = (page - 1) * limit;
 
@@ -103,8 +130,9 @@ emailRoutes.get('/', async (c) => {
   let dataQuery = `
     SELECT
       id, from_addr, to_addr, to_prefix, subject, is_read, created_at,
-      substr(COALESCE(text_body, ''), 1, 8192) AS text_preview,
-      substr(COALESCE(html_body, ''), 1, 16384) AS html_preview
+      snippet, ai_code, ai_summary, attachment_count,
+      CASE WHEN COALESCE(snippet, '') <> '' THEN '' ELSE substr(COALESCE(text_body, ''), 1, 8192) END AS text_preview,
+      CASE WHEN COALESCE(snippet, '') <> '' THEN '' ELSE substr(COALESCE(html_body, ''), 1, 16384) END AS html_preview
     FROM emails`;
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -112,6 +140,13 @@ emailRoutes.get('/', async (c) => {
   if (prefix) {
     conditions.push('to_prefix = ?');
     params.push(prefix);
+  }
+  if (searchQuery) {
+    conditions.push(
+      "(lower(to_prefix) LIKE ? ESCAPE '\\' OR lower(from_addr) LIKE ? ESCAPE '\\' OR lower(to_addr) LIKE ? ESCAPE '\\' OR lower(subject) LIKE ? ESCAPE '\\' OR lower(snippet) LIKE ? ESCAPE '\\' OR lower(ai_code) LIKE ? ESCAPE '\\' OR lower(text_body) LIKE ? ESCAPE '\\')",
+    );
+    const like = `%${escapeLikePattern(searchQuery.toLowerCase())}%`;
+    params.push(like, like, like, like, like, like, like);
   }
   if (unreadOnly) {
     conditions.push('is_read = 0');
@@ -133,21 +168,32 @@ emailRoutes.get('/', async (c) => {
   return c.json({
     data: dataResult.results.map((email) => {
       const { text_preview, html_preview, ...rest } = email;
-      const rawText = typeof text_preview === 'string'
-        ? text_preview
-        : typeof rest.body_preview === 'string' ? rest.body_preview : '';
-      const rawHtml = typeof html_preview === 'string' ? html_preview : '';
-      const subject = typeof rest.subject === 'string' ? rest.subject : '';
-      const cleanPreview = extractCleanEmailText({
-        text_body: rawText,
-        html_body: rawHtml,
-        subject,
-      });
-      const snippet = summarizeEmailText(cleanPreview, 140).replace(/\s+/g, ' ').trim();
+      const storedSnippet = typeof rest.snippet === 'string' ? rest.snippet.trim() : '';
+      let snippet = storedSnippet;
+      let bodyPreview = storedSnippet;
+
+      if (!snippet) {
+        const rawText = typeof text_preview === 'string'
+          ? text_preview
+          : typeof rest.body_preview === 'string' ? rest.body_preview : '';
+        const rawHtml = typeof html_preview === 'string' ? html_preview : '';
+        const subject = typeof rest.subject === 'string' ? rest.subject : '';
+        const cleanPreview = extractCleanEmailText({
+          text_body: rawText,
+          html_body: rawHtml,
+          subject,
+        });
+        snippet = summarizeEmailText(cleanPreview, 140).replace(/\s+/g, ' ').trim();
+        bodyPreview = cleanPreview.slice(0, 1000);
+      }
+
       return {
         ...rest,
-        body_preview: cleanPreview.slice(0, 1000),
+        body_preview: bodyPreview,
         snippet,
+        ai_code: typeof rest.ai_code === 'string' ? rest.ai_code : '',
+        ai_summary: typeof rest.ai_summary === 'string' ? rest.ai_summary : '',
+        attachment_count: Number(rest.attachment_count) || 0,
         is_read: Boolean(rest.is_read),
       };
     }),
@@ -162,6 +208,113 @@ emailRoutes.get('/unread-count', async (c) => {
   const unreadCount = await countUnreadEmails(c.env.DB);
 
   return c.json({ unread_count: unreadCount });
+});
+
+emailRoutes.post('/mark-all-read', async (c) => {
+  const body = await c.req.json<{ prefix?: unknown }>().catch(() => null);
+  const prefix = body && typeof body.prefix === 'string' ? body.prefix.trim().toLowerCase() : '';
+
+  const result = prefix
+    ? await c.env.DB.prepare(
+      'UPDATE emails SET is_read = 1 WHERE is_read = 0 AND to_prefix = ?',
+    ).bind(prefix).run()
+    : await c.env.DB.prepare(
+      'UPDATE emails SET is_read = 1 WHERE is_read = 0',
+    ).run();
+
+  const unreadCount = await countUnreadEmails(c.env.DB);
+  const updatedCount = result.meta.changes ?? 0;
+
+  if (updatedCount > 0) {
+    await safeRecordAuditLog(c.env.DB, {
+      category: 'email',
+      action: 'email.mark_all_read',
+      status: 'success',
+      actor: 'admin',
+      summary: prefix ? `已将前缀 ${prefix} 下的 ${updatedCount} 封邮件标为已读` : `已将 ${updatedCount} 封邮件全部标为已读`,
+      details: { updated_count: updatedCount, ...(prefix ? { prefix } : {}) },
+      ipAddress: requestIp(c.req.raw),
+    });
+  }
+
+  return c.json({
+    success: true,
+    updated_count: updatedCount,
+    unread_count: unreadCount,
+  });
+});
+
+emailRoutes.post('/batch-delete', async (c) => {
+  const body = await c.req.json<{ ids?: unknown }>().catch(() => null);
+  if (!body || !Array.isArray(body.ids) || body.ids.length === 0) {
+    return c.json({ error: '请选择要删除的邮件' }, 400);
+  }
+  if (body.ids.length > 100) {
+    return c.json({ error: '单次最多批量删除 100 封邮件' }, 400);
+  }
+
+  const ids = [...new Set(
+    body.ids
+      .map((item) => (typeof item === 'number' ? item : Number(String(item).trim())))
+      .filter((num) => Number.isSafeInteger(num) && num > 0),
+  )];
+  if (!ids.length) {
+    return c.json({ error: '无效的邮件 ID 列表' }, 400);
+  }
+
+  const placeholders = ids.map(() => '?').join(', ');
+  const [, deleteResult] = await c.env.DB.batch([
+    c.env.DB.prepare(`DELETE FROM email_downstreams WHERE email_id IN (${placeholders})`).bind(...ids),
+    c.env.DB.prepare(`DELETE FROM emails WHERE id IN (${placeholders})`).bind(...ids),
+  ]);
+
+  const deletedCount = deleteResult?.meta?.changes ?? ids.length;
+  const unreadCount = await countUnreadEmails(c.env.DB);
+
+  await safeRecordAuditLog(c.env.DB, {
+    category: 'email',
+    action: 'email.batch_delete',
+    status: 'success',
+    actor: 'admin',
+    summary: `已批量删除 ${deletedCount} 封邮件`,
+    details: { count: deletedCount, ids: ids.slice(0, 20) },
+    ipAddress: requestIp(c.req.raw),
+  });
+
+  return c.json({
+    success: true,
+    deleted_count: deletedCount,
+    unread_count: unreadCount,
+  });
+});
+
+emailRoutes.get('/:id/raw', async (c) => {
+  const id = c.req.param('id');
+  const email = await fetchEmailById(c.env.DB, id);
+  if (!email) {
+    return c.json({ error: '邮件不存在' }, 404);
+  }
+
+  const fallbackEml = [
+    `From: ${email.from_addr}`,
+    `To: ${email.to_addr}`,
+    `Date: ${new Date(email.created_at).toUTCString()}`,
+    `Subject: ${email.subject}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    email.text_body || '',
+  ].join('\r\n');
+
+  const content = email.raw_body || fallbackEml;
+  return new Response(content, {
+    status: 200,
+    headers: {
+      'Content-Type': 'message/rfc822; charset=utf-8',
+      'Content-Disposition': `attachment; filename="mailcast-${email.id}.eml"`,
+      'Cache-Control': 'no-store',
+    },
+  });
 });
 
 emailRoutes.get('/:id', async (c) => {
@@ -194,17 +347,26 @@ emailRoutes.get('/:id', async (c) => {
 
 emailRoutes.patch('/:id/read', async (c) => {
   const id = c.req.param('id');
+  const body = await c.req.json<{ is_read?: unknown }>().catch(() => null);
+  const markRead = body && typeof body.is_read === 'boolean' ? body.is_read : true;
+
   const email = await c.env.DB.prepare(
     'SELECT id FROM emails WHERE id = ?',
   ).bind(id).first<{ id: number }>();
 
   if (!email) {
-    return c.json({ error: 'Not found' }, 404);
+    return c.json({ error: '邮件不存在' }, 404);
   }
 
-  await c.env.DB.prepare(
-    'UPDATE emails SET is_read = 1 WHERE id = ? AND is_read = 0',
-  ).bind(id).run();
+  if (markRead) {
+    await c.env.DB.prepare(
+      'UPDATE emails SET is_read = 1 WHERE id = ? AND is_read = 0',
+    ).bind(id).run();
+  } else {
+    await c.env.DB.prepare(
+      'UPDATE emails SET is_read = 0 WHERE id = ? AND is_read = 1',
+    ).bind(id).run();
+  }
 
   const unreadCount = await countUnreadEmails(c.env.DB);
 
@@ -468,7 +630,7 @@ emailRoutes.post('/:id/downstreams/:downstreamId/retry', async (c) => {
   const downstreamId = c.req.param('downstreamId');
   const row = await c.env.DB.prepare(`
     SELECT
-      e.id, e.from_addr, e.to_addr, e.to_prefix, e.subject,
+      e.id, e.from_addr, e.envelope_from, e.to_addr, e.to_prefix, e.subject,
       e.text_body, e.html_body, e.body_truncated, e.raw_body, e.raw_truncated,
       e.downstream_recorded, e.is_read, e.created_at,
       d.id AS downstream_id,

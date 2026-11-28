@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { isUniqueConstraintError } from '../d1';
 import { sendTgTextMessage, TelegramApiError } from '../telegram/notify';
 import {
   getTelegramBot,
@@ -9,12 +10,17 @@ import {
 import type { Env, TgRule } from '../types';
 import { requestIp, safeRecordAuditLog } from '../audit';
 import { getEmailDestination, normalizeDestinationId } from '../email/destinations';
+import { errorDescription } from '../email/errors';
+import { emailSendErrorPayload } from '../email/forward';
+import { resolveOutboundEmailProvider } from '../email/outbound';
 import { getBarkEndpoint, normalizeBarkEndpointId } from '../bark/endpoints';
 import { BarkApiError, sendBarkPush } from '../bark/notify';
+import { getEmailSenderAddress, getRoutingAndRetentionSettings } from '../settings';
+import { latestReceivingAddress } from './settings';
 
 export const ruleRoutes = new Hono<{ Bindings: Env }>();
 
-const PREFIX_RE = /^(?:\*|[a-zA-Z0-9._-]+)$/;
+const PREFIX_RE = /^(?:\*|[a-zA-Z0-9._+-]+)$/;
 
 // The parser lower-cases the receiving prefix and the handler matches with
 // `=`, so a rule is only reachable if it is stored lower-case as well.
@@ -24,7 +30,10 @@ function normalizeRulePrefix(value: string | undefined): string {
 
 function validateRulePrefix(prefix: string): string | null {
   if (!prefix) return '请填写收件前缀';
-  if (!PREFIX_RE.test(prefix)) return '前缀只能是 *，或包含字母、数字、点、下划线和连字符';
+  if (prefix !== '*' && (prefix.startsWith('+') || prefix.endsWith('+'))) {
+    return '前缀不能以加号开头或结尾';
+  }
+  if (!PREFIX_RE.test(prefix)) return '前缀只能是 *，或包含字母、数字、点、加号、下划线和连字符';
   return null;
 }
 
@@ -143,9 +152,17 @@ ruleRoutes.post('/forward', async (c) => {
   const destination = await getEmailDestination(c.env.DB, destinationId!);
   if (!destination) return c.json({ error: '选择的邮件目标不存在' }, 400);
 
-  const result = await c.env.DB.prepare(
-    'INSERT INTO forward_rules (prefix, destination_id, enabled, created_at) VALUES (?, ?, 1, datetime())'
-  ).bind(prefix, destinationId).run();
+  let result: D1Result;
+  try {
+    result = await c.env.DB.prepare(
+      'INSERT INTO forward_rules (prefix, destination_id, enabled, created_at) VALUES (?, ?, 1, ?)'
+    ).bind(prefix, destinationId, new Date().toISOString()).run();
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return c.json({ error: '该收件前缀已存在指向同一邮件目标的规则' }, 409);
+    }
+    throw error;
+  }
 
   await safeRecordAuditLog(c.env.DB, {
     category: 'rule', action: 'rule.forward.create', status: 'success', actor: 'admin',
@@ -171,9 +188,17 @@ ruleRoutes.put('/forward/:id', async (c) => {
   const destination = await getEmailDestination(c.env.DB, destinationId!);
   if (!destination) return c.json({ error: '选择的邮件目标不存在' }, 400);
 
-  const result = await c.env.DB.prepare(
-    'UPDATE forward_rules SET prefix = ?, destination_id = ? WHERE id = ?',
-  ).bind(prefix, destinationId, id).run();
+  let result: D1Result;
+  try {
+    result = await c.env.DB.prepare(
+      'UPDATE forward_rules SET prefix = ?, destination_id = ? WHERE id = ?',
+    ).bind(prefix, destinationId, id).run();
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return c.json({ error: '该收件前缀已存在指向同一邮件目标的规则' }, 409);
+    }
+    throw error;
+  }
 
   if (result.meta.changes === 0) {
     return c.json({ error: '转发规则不存在' }, 404);
@@ -209,6 +234,87 @@ ruleRoutes.patch('/forward/:id', async (c) => {
   });
 
   return c.json({ success: true });
+});
+
+ruleRoutes.post('/forward/:id/test', async (c) => {
+  const id = c.req.param('id');
+  const rule = await c.env.DB.prepare(`
+    SELECT r.id, r.prefix, r.destination_id, d.name AS destination_name, d.email_address AS target_email
+    FROM forward_rules r
+    JOIN email_destinations d ON d.id = r.destination_id
+    WHERE r.id = ?
+  `).bind(id).first<{
+    id: number;
+    prefix: string;
+    destination_id: number;
+    destination_name: string;
+    target_email: string;
+  }>();
+  if (!rule) return c.json({ error: '转发规则不存在' }, 404);
+
+  let provider;
+  let fromAddress;
+  try {
+    const [resolvedProvider, latestAddr, routingSettings] = await Promise.all([
+      resolveOutboundEmailProvider(c.env),
+      latestReceivingAddress(c.env.DB),
+      getRoutingAndRetentionSettings(c.env.DB).catch(() => null),
+    ]);
+    provider = resolvedProvider;
+    const fallbackAddr = latestAddr || (routingSettings?.receiving_domain ? `test@${routingSettings.receiving_domain}` : '');
+    fromAddress = await getEmailSenderAddress(
+      c.env.DB,
+      c.env.EMAIL_FROM_ADDRESS,
+      fallbackAddr,
+    );
+  } catch (error) {
+    return c.json({ error: errorDescription(error, '邮件发送尚未配置') }, 400);
+  }
+
+  try {
+    await provider.send({
+      from: fromAddress,
+      to: rule.target_email,
+      subject: `MailCast 规则测试 (${rule.prefix})`,
+      text: [
+        '这是一封来自 MailCast 的邮箱转发规则测试邮件。',
+        '',
+        `规则前缀：${rule.prefix}`,
+        `目标名称：${rule.destination_name}`,
+        `目标邮箱：${rule.target_email}`,
+        `发送服务：${provider.name}`,
+        `发件地址：${fromAddress}`,
+      ].join('\n'),
+    });
+  } catch (error) {
+    const payload = emailSendErrorPayload(error);
+    await safeRecordAuditLog(c.env.DB, {
+      category: 'delivery',
+      action: 'delivery.forward.rule_test',
+      status: 'failed',
+      actor: 'admin',
+      targetType: 'forward_rule',
+      targetId: rule.id,
+      summary: `邮箱转发规则测试失败：${rule.prefix} → ${rule.target_email}`,
+      details: { prefix: rule.prefix, target_email: rule.target_email, error: payload.email.description },
+      ipAddress: requestIp(c.req.raw),
+    });
+    return c.json(payload, 502);
+  }
+
+  await safeRecordAuditLog(c.env.DB, {
+    category: 'delivery',
+    action: 'delivery.forward.rule_test',
+    status: 'success',
+    actor: 'admin',
+    targetType: 'forward_rule',
+    targetId: rule.id,
+    summary: `邮箱转发规则测试成功：${rule.prefix} → ${rule.target_email}`,
+    details: { prefix: rule.prefix, target_email: rule.target_email, from_address: fromAddress },
+    ipAddress: requestIp(c.req.raw),
+  });
+
+  return c.json({ success: true, from_address: fromAddress });
 });
 
 ruleRoutes.delete('/forward/:id', async (c) => {
@@ -251,9 +357,17 @@ ruleRoutes.post('/bark', async (c) => {
   if (problem) return c.json({ error: problem }, 400);
   const endpoint = await getBarkEndpoint(c.env.DB, endpointId!);
   if (!endpoint) return c.json({ error: '选择的 Bark 目标不存在' }, 400);
-  const result = await c.env.DB.prepare(
-    'INSERT INTO bark_rules (prefix, endpoint_id, enabled, created_at) VALUES (?, ?, 1, datetime())',
-  ).bind(prefix, endpointId).run();
+  let result: D1Result;
+  try {
+    result = await c.env.DB.prepare(
+      'INSERT INTO bark_rules (prefix, endpoint_id, enabled, created_at) VALUES (?, ?, 1, ?)',
+    ).bind(prefix, endpointId, new Date().toISOString()).run();
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return c.json({ error: '该收件前缀已存在指向同一 Bark 目标的规则' }, 409);
+    }
+    throw error;
+  }
   await safeRecordAuditLog(c.env.DB, {
     category: 'rule', action: 'rule.bark.create', status: 'success', actor: 'admin',
     targetType: 'bark_rule', targetId: result.meta.last_row_id,
@@ -272,9 +386,17 @@ ruleRoutes.put('/bark/:id', async (c) => {
   if (problem) return c.json({ error: problem }, 400);
   const endpoint = await getBarkEndpoint(c.env.DB, endpointId!);
   if (!endpoint) return c.json({ error: '选择的 Bark 目标不存在' }, 400);
-  const result = await c.env.DB.prepare(
-    'UPDATE bark_rules SET prefix = ?, endpoint_id = ? WHERE id = ?',
-  ).bind(prefix, endpointId, id).run();
+  let result: D1Result;
+  try {
+    result = await c.env.DB.prepare(
+      'UPDATE bark_rules SET prefix = ?, endpoint_id = ? WHERE id = ?',
+    ).bind(prefix, endpointId, id).run();
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return c.json({ error: '该收件前缀已存在指向同一 Bark 目标的规则' }, 409);
+    }
+    throw error;
+  }
   if (result.meta.changes === 0) return c.json({ error: 'Bark 规则不存在' }, 404);
   await safeRecordAuditLog(c.env.DB, {
     category: 'rule', action: 'rule.bark.update', status: 'success', actor: 'admin',
@@ -388,9 +510,17 @@ ruleRoutes.post('/tg', async (c) => {
     return c.json({ error: '选择的 Telegram Bot 不存在' }, 400);
   }
 
-  const result = await c.env.DB.prepare(
-    'INSERT INTO tg_rules (prefix, chat_id, bot_id, enabled, created_at) VALUES (?, ?, ?, 1, datetime())'
-  ).bind(prefix, chatId, botId).run();
+  let result: D1Result;
+  try {
+    result = await c.env.DB.prepare(
+      'INSERT INTO tg_rules (prefix, chat_id, bot_id, enabled, created_at) VALUES (?, ?, ?, 1, ?)'
+    ).bind(prefix, chatId, botId, new Date().toISOString()).run();
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return c.json({ error: '该收件前缀已存在相同的 Telegram 推送规则' }, 409);
+    }
+    throw error;
+  }
 
   await safeRecordAuditLog(c.env.DB, {
     category: 'rule', action: 'rule.telegram.create', status: 'success', actor: 'admin',
@@ -438,9 +568,17 @@ ruleRoutes.put('/tg/:id', async (c) => {
     return c.json({ error: '选择的 Telegram Bot 不存在' }, 400);
   }
 
-  const result = await c.env.DB.prepare(
-    'UPDATE tg_rules SET prefix = ?, chat_id = ?, bot_id = ? WHERE id = ?',
-  ).bind(prefix, chatId, botId, id).run();
+  let result: D1Result;
+  try {
+    result = await c.env.DB.prepare(
+      'UPDATE tg_rules SET prefix = ?, chat_id = ?, bot_id = ? WHERE id = ?',
+    ).bind(prefix, chatId, botId, id).run();
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return c.json({ error: '该收件前缀已存在相同的 Telegram 推送规则' }, 409);
+    }
+    throw error;
+  }
 
   if (result.meta.changes === 0) {
     return c.json({ error: 'Telegram 规则不存在' }, 404);

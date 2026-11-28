@@ -656,7 +656,7 @@ export async function waitForEmailForPrincipal(
     SELECT
       id, from_addr, envelope_from, to_addr, to_prefix, subject,
       substr(COALESCE(text_body, ''), 1, 32768) AS text_body,
-      substr(COALESCE(html_body, ''), 1, 65536) AS html_body,
+      COALESCE(html_body, '') AS html_body,
       created_at
     FROM emails
     WHERE ${conditions.join(' AND ')}
@@ -678,7 +678,7 @@ export async function waitForEmailForPrincipal(
     }>();
 
     if (hit) {
-      const strippedHtml = stripLargeDataUris(hit.html_body || '');
+      const strippedHtml = stripLargeDataUris(hit.html_body || '').slice(0, MAX_HTML_CLEAN_SLICE);
       const cleanText = extractCleanEmailText({
         text_body: hit.text_body,
         html_body: strippedHtml,

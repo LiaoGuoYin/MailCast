@@ -134,6 +134,75 @@ describe('email read state', () => {
     expect(database.statements.some(({ query }) => query.includes('is_read = 0'))).toBe(true);
   });
 
+  it('normalizes uppercase prefix query filters to match stored lowercase prefixes', async () => {
+    const database = fakeEmailDatabase({
+      total: 1,
+      unreadCount: 0,
+      rows: [],
+    });
+
+    const response = await emailRoutes.request('/?page=1&limit=20&prefix=%20GitHub%20', {}, {
+      DB: database.db,
+    } as Env);
+
+    expect(response.status).toBe(200);
+    expect(database.statements.some(({ query, values }) => (
+      query.includes('to_prefix = ?') && values[0] === 'github'
+    ))).toBe(true);
+  });
+
+  it('supports multi-field search (q), marking unread, mark-all-read, batch delete, and .eml download', async () => {
+    const database = fakeEmailDatabase({
+      total: 1,
+      unreadCount: 3,
+      emailId: 8,
+      emailRow: {
+        ...baseEmail,
+        id: 8,
+        envelope_from: 'bounce@example.com',
+        raw_body: 'From: sender@example.com\r\nSubject: Invoice\r\n\r\nTotal $10',
+      },
+      rows: [],
+    });
+
+    // Multi-field search (case-insensitive + LIKE wildcard escaping)
+    const searchRes = await emailRoutes.request('/?q=Invoice_100%25', {}, { DB: database.db } as Env);
+    expect(searchRes.status).toBe(200);
+    expect(database.statements.some(({ query, values }) => (
+      query.includes('lower(subject) LIKE ?') && values.includes('%invoice\\_100\\%%')
+    ))).toBe(true);
+
+    // Mark as unread
+    const unreadRes = await emailRoutes.request('/8/read', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_read: false }),
+    }, { DB: database.db } as Env);
+    expect(unreadRes.status).toBe(200);
+    expect(database.statements.some(({ query }) => (
+      query.includes('UPDATE emails SET is_read = 0')
+    ))).toBe(true);
+
+    // Mark all read
+    const allReadRes = await emailRoutes.request('/mark-all-read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefix: 'GitHub' }),
+    }, { DB: database.db } as Env);
+    expect(allReadRes.status).toBe(200);
+    expect(database.statements.some(({ query, values }) => (
+      query.includes('UPDATE emails SET is_read = 1 WHERE is_read = 0 AND to_prefix = ?')
+        && values[0] === 'github'
+    ))).toBe(true);
+
+    // Raw .eml download
+    const rawRes = await emailRoutes.request('/8/raw', {}, { DB: database.db } as Env);
+    expect(rawRes.status).toBe(200);
+    expect(rawRes.headers.get('Content-Type')).toContain('message/rfc822');
+    expect(rawRes.headers.get('Content-Disposition')).toContain('mailcast-8.eml');
+    await expect(rawRes.text()).resolves.toContain('Subject: Invoice');
+  });
+
   it('does not update a missing email', async () => {
     const database = fakeEmailDatabase({ emailId: null, unreadCount: 0 });
     const response = await emailRoutes.request('/404/read', {

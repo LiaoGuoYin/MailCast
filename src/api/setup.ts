@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { getEmailDeliveryConfig } from '../settings';
+import { getEmailDeliveryConfig, getRoutingAndRetentionSettings } from '../settings';
 import type { EmailProvider, Env } from '../types';
 import { mailDomainFromAddress } from './settings';
 
@@ -32,8 +32,9 @@ export interface SetupStatus {
 export function deriveSetupStatus(
   counts: SetupCounts,
   sending: { provider: EmailProvider; configured: boolean },
+  configuredDomain = '',
 ): SetupStatus {
-  const domain = mailDomainFromAddress(counts.latest_to_addr ?? '');
+  const domain = mailDomainFromAddress(counts.latest_to_addr ?? '') || configuredDomain;
   const ruleCount = counts.forward_rules + counts.telegram_rules + counts.bark_rules;
   const receiving = { done: Boolean(counts.latest_to_addr), domain };
   const rules = { done: ruleCount > 0, count: ruleCount };
@@ -53,9 +54,10 @@ export function deriveSetupStatus(
 export const setupRoutes = new Hono<{ Bindings: Env }>();
 
 setupRoutes.get('/', async (c) => {
-  const [counts, delivery] = await Promise.all([
+  const [counts, delivery, routing] = await Promise.all([
     c.env.DB.prepare(SETUP_COUNTS_SQL).first<SetupCounts>(),
     getEmailDeliveryConfig(c.env.DB),
+    getRoutingAndRetentionSettings(c.env.DB).catch(() => null),
   ]);
   const configured = delivery.provider === 'resend'
     ? Boolean(delivery.resend_api_key)
@@ -63,5 +65,6 @@ setupRoutes.get('/', async (c) => {
   return c.json(deriveSetupStatus(
     counts ?? { latest_to_addr: null, forward_rules: 0, telegram_rules: 0, bark_rules: 0 },
     { provider: delivery.provider, configured },
+    routing?.receiving_domain || '',
   ));
 });

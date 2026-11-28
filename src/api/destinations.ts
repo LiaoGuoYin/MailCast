@@ -14,7 +14,9 @@ import {
   normalizeDestinationId,
 } from '../email/destinations';
 import { validateEmailAddress } from '../email/forward';
+import { getRoutingAndRetentionSettings } from '../settings';
 import type { Env } from '../types';
+import { mailDomainFromAddress } from './settings';
 
 export const destinationRoutes = new Hono<{ Bindings: Env }>();
 
@@ -51,6 +53,14 @@ destinationRoutes.post('/emails', async (c) => {
   const problem = nameProblem(name) || validateEmailAddress(emailAddress);
   if (problem) return c.json({ error: problem }, 400);
 
+  const routingSettings = await getRoutingAndRetentionSettings(c.env.DB).catch(() => null);
+  if (
+    routingSettings?.receiving_domain
+    && mailDomainFromAddress(emailAddress) === routingSettings.receiving_domain
+  ) {
+    return c.json({ error: '不能将当前收件域名下的地址添加为邮件转发目标，以免产生无限循环转发' }, 400);
+  }
+
   const now = new Date().toISOString();
   let result: D1Result;
   try {
@@ -83,6 +93,14 @@ destinationRoutes.put('/emails/:id', async (c) => {
   const emailAddress = body.email_address?.trim().toLowerCase() ?? '';
   const problem = nameProblem(name) || validateEmailAddress(emailAddress);
   if (problem) return c.json({ error: problem }, 400);
+
+  const routingSettings = await getRoutingAndRetentionSettings(c.env.DB).catch(() => null);
+  if (
+    routingSettings?.receiving_domain
+    && mailDomainFromAddress(emailAddress) === routingSettings.receiving_domain
+  ) {
+    return c.json({ error: '不能将当前收件域名下的地址添加为邮件转发目标，以免产生无限循环转发' }, 400);
+  }
 
   try {
     await c.env.DB.prepare(`

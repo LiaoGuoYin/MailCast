@@ -39,15 +39,17 @@ describe('Telegram rule validation', () => {
 });
 
 describe('Forward rule validation', () => {
-  it('accepts exact prefixes, wildcard rules, and saved destinations', () => {
+  it('accepts exact prefixes, plus-tagged subaddresses, wildcard rules, and saved destinations', () => {
     expect(validateForwardRuleInput('inbox', 1)).toBeNull();
+    expect(validateForwardRuleInput('github+security', 1)).toBeNull();
     expect(validateForwardRuleInput('*', 2)).toBeNull();
+    expect(validateForwardRuleInput('+leading', 1)).toBe('前缀不能以加号开头或结尾');
   });
 
   it('returns the expected Chinese validation messages', () => {
     expect(validateForwardRuleInput('', 1)).toBe('请填写收件前缀');
     expect(validateForwardRuleInput('bad prefix', 1))
-      .toBe('前缀只能是 *，或包含字母、数字、点、下划线和连字符');
+      .toBe('前缀只能是 *，或包含字母、数字、点、加号、下划线和连字符');
     expect(validateForwardRuleInput('inbox', null)).toBe('请选择邮件目标');
   });
 });
@@ -76,7 +78,7 @@ describe('Forward rule updates', () => {
   });
 
   it.each([
-    [{ prefix: 'bad prefix', destination_id: 3 }, '前缀只能是 *，或包含字母、数字、点、下划线和连字符'],
+    [{ prefix: 'bad prefix', destination_id: 3 }, '前缀只能是 *，或包含字母、数字、点、加号、下划线和连字符'],
     [{ prefix: 'inbox' }, '请选择邮件目标'],
   ])('rejects invalid input', async (payload, message) => {
     const prepare = vi.fn();

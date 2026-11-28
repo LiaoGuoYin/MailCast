@@ -7,6 +7,14 @@
 
 export type EmailProvider = 'resend' | 'cloudflare';
 export type AiProvider = 'none' | 'workers-ai' | 'openai';
+export type WildcardMode = 'always' | 'fallback';
+
+export interface EmailAttachmentMeta {
+  filename: string;
+  mime_type: string;
+  size: number;
+  disposition: 'attachment' | 'inline';
+}
 
 // GET /emails rows: no bodies, only a cleaned preview.
 export interface EmailSummary {
@@ -19,6 +27,9 @@ export interface EmailSummary {
   created_at: string;
   body_preview: string;
   snippet: string;
+  ai_code?: string;
+  ai_summary?: string;
+  attachment_count?: number;
 }
 
 export interface EmailListResponse {
@@ -80,6 +91,10 @@ export interface EmailDetail {
   raw_truncated: boolean;
   downstream_recorded: boolean;
   is_read: boolean;
+  ai_code?: string;
+  ai_summary?: string;
+  attachment_count?: number;
+  attachments?: EmailAttachmentMeta[];
   created_at: string;
   reply_to_addr: string;
   replies: SentEmailRecord[];
@@ -240,7 +255,9 @@ export interface AiConfig {
   provider: AiProvider;
   model: string;
   base_url: string;
-  api_key: string;
+  api_key?: string;
+  api_key_configured: boolean;
+  api_key_hint: string;
 }
 
 export interface EmailSenderSettings {
@@ -253,11 +270,27 @@ export interface EmailSenderSettings {
   binding_configured: boolean;
 }
 
+export interface RoutingSettings {
+  receiving_domain: string;
+  wildcard_mode: WildcardMode;
+  retention_days: number;
+  last_test_sent_at: string;
+}
+
+export interface StorageOverview {
+  email_count: number;
+  sent_count: number;
+  approx_bytes: number;
+}
+
 // GET /settings
 export interface SettingsResponse {
   ai: AiConfig;
   email_sender: EmailSenderSettings;
+  routing?: RoutingSettings;
+  storage?: StorageOverview;
   mail_domain: string;
+  active_sessions?: number;
 }
 
 // POST /settings/email-sender/test

@@ -727,4 +727,92 @@ describe('MCP Streamable HTTP endpoint & SDK compliance', () => {
     }), { DB: store.db } as Env);
     expect(afterRevoke.status).toBe(401);
   });
+
+  it('respects allowPlusTags=false on +tag subaddresses and strips huge inline data URIs before OTP extraction', async () => {
+    const hugeBanner = `data:image/png;base64,${'A'.repeat(80_000)}`;
+    const store = createInMemoryMcpDb({
+      emails: [
+        makeEmail({
+          id: 21,
+          to_addr: 'ci+github@example.com',
+          to_prefix: 'ci+github',
+          subject: 'Tagged email',
+          text_body: 'Your code is 112233.',
+        }),
+        makeEmail({
+          id: 22,
+          to_addr: 'ci@example.com',
+          to_prefix: 'ci',
+          subject: 'HTML-only login verification',
+          text_body: '',
+          html_body: `<html><body><img src="${hugeBanner}"><p>Your verification code is 884422.</p><a href="https://login.example.com/magic">Verify</a></body></html>`,
+        }),
+      ],
+    });
+
+    const { token: strictToken } = await store.issueToken({
+      name: 'Strict CI Reader',
+      scopes: ['mail:read'],
+      prefixes: ['ci'],
+      allowPlusTags: false,
+    });
+
+    const mcpApp = new Hono<{ Bindings: Env }>();
+    mcpApp.route('/mcp', createMcpRoutes());
+    const callWithToken = async (bearer: string, name: string, args: Record<string, unknown>) => {
+      const res = await mcpApp.fetch(new Request('https://mail.example.com/mcp', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      }), { DB: store.db } as Env);
+      const body = await res.json<{ result: { isError?: boolean; structuredContent: Record<string, unknown> } }>();
+      return body.result;
+    };
+
+    // Strict token (allowPlusTags=false) cannot read ci+github (#21), only exact ci (#22)
+    const listStrict = await callWithToken(strictToken, 'list_emails', { prefix: 'ci' });
+    expect(listStrict.isError).toBeFalsy();
+    const listedIds = (listStrict.structuredContent.emails as Array<{ id: number }>).map((e) => e.id);
+    expect(listedIds).toEqual([22]);
+
+    const blockedSubaddrList = await callWithToken(strictToken, 'list_emails', { prefix: 'ci+github' });
+    expect(blockedSubaddrList.isError).toBe(true);
+    expect(blockedSubaddrList.structuredContent.code).toBe('FORBIDDEN_PREFIX');
+
+    const blockedSubaddrGet = await callWithToken(strictToken, 'get_email', { id: 21 });
+    expect(blockedSubaddrGet.isError).toBe(true);
+    expect(blockedSubaddrGet.structuredContent.code).toBe('FORBIDDEN_PREFIX');
+
+    // Huge >64KB data:image banner in HTML does not push OTP or links past the 64KB slice in get_email or wait_for_email
+    const detail22 = await callWithToken(strictToken, 'get_email', { id: 22 });
+    expect(detail22.isError).toBeFalsy();
+    const email22 = detail22.structuredContent.email as {
+      untrusted: { code_candidates: string[]; links: Array<{ url: string }> };
+    };
+    expect(email22.untrusted.code_candidates).toContain('884422');
+    expect(email22.untrusted.links.map((l) => l.url)).toContain('https://login.example.com/magic');
+
+    const wait22 = await callWithToken(strictToken, 'wait_for_email', {
+      prefix: 'ci',
+      after_id: 20,
+      timeout_seconds: 1,
+    });
+    expect(wait22.isError).toBeFalsy();
+    expect(wait22.structuredContent.found).toBe(true);
+    const waited = wait22.structuredContent.email as {
+      id: number;
+      untrusted: { code_candidates: string[]; links: Array<{ url: string }> };
+    };
+    expect(waited.id).toBe(22);
+    expect(waited.untrusted.code_candidates).toContain('884422');
+    expect(waited.untrusted.links.map((l) => l.url)).toContain('https://login.example.com/magic');
+  });
 });
