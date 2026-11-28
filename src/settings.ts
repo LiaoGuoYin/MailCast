@@ -1,8 +1,13 @@
-import type { AiConfig, EmailProvider, McpSettings } from './types';
+import type { AiConfig, EmailProvider, McpSettings, PublicAiConfig, WildcardMode } from './types';
 
 const EMAIL_FROM_ADDRESS_KEY = 'email_from_address';
 const EMAIL_PROVIDER_KEY = 'email_provider';
 const RESEND_API_KEY_KEY = 'resend_api_key';
+const RECEIVING_DOMAIN_KEY = 'receiving_domain';
+const WILDCARD_MODE_KEY = 'wildcard_mode';
+const RETENTION_DAYS_KEY = 'retention_days';
+const LAST_TEST_SENT_AT_KEY = 'last_test_sent_at';
+const BACKFILL_CURSOR_KEY = 'backfill_header_from_cursor';
 const MCP_ENABLED_KEY = 'mcp_enabled';
 const MCP_DAILY_SEND_LIMIT_KEY = 'mcp_daily_send_limit';
 const DEFAULT_MCP_DAILY_SEND_LIMIT = 30;
@@ -137,6 +142,11 @@ export async function getEmailSenderAddress(
 
 const DEFAULT_AI_CONFIG: AiConfig = { provider: 'none', model: '', base_url: '', api_key: '' };
 
+export function aiKeyHint(apiKey: string): string {
+  const normalized = apiKey.trim();
+  return normalized ? `••••${normalized.slice(-4)}` : '';
+}
+
 export async function getAiConfig(db: D1Database): Promise<AiConfig> {
   const raw = await getSetting(db, 'ai_config');
   if (!raw) return { ...DEFAULT_AI_CONFIG };
@@ -145,6 +155,102 @@ export async function getAiConfig(db: D1Database): Promise<AiConfig> {
   } catch {
     return { ...DEFAULT_AI_CONFIG };
   }
+}
+
+export async function getPublicAiConfig(db: D1Database): Promise<PublicAiConfig> {
+  const config = await getAiConfig(db);
+  return {
+    provider: config.provider,
+    model: config.model,
+    base_url: config.base_url,
+    api_key_configured: Boolean(config.api_key.trim()),
+    api_key_hint: aiKeyHint(config.api_key),
+  };
+}
+
+export interface RoutingAndRetentionSettings {
+  receiving_domain: string;
+  wildcard_mode: WildcardMode;
+  retention_days: number;
+  last_test_sent_at: string;
+}
+
+export function normalizeDomainName(value: string | null | undefined): string {
+  const trimmed = (value ?? '').trim().toLowerCase().replace(/^@+/, '');
+  if (!trimmed) return '';
+  if (trimmed.length > 253 || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+export function normalizeWildcardMode(value: string | null | undefined): WildcardMode {
+  return value === 'fallback' ? 'fallback' : 'always';
+}
+
+export function normalizeRetentionDays(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value ?? 0);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(3650, Math.floor(num));
+}
+
+export async function getRoutingAndRetentionSettings(
+  db: D1Database,
+): Promise<RoutingAndRetentionSettings> {
+  const [receivingDomain, wildcardMode, retentionDays, lastTestSentAt] = await Promise.all([
+    getSetting(db, RECEIVING_DOMAIN_KEY),
+    getSetting(db, WILDCARD_MODE_KEY),
+    getSetting(db, RETENTION_DAYS_KEY),
+    getSetting(db, LAST_TEST_SENT_AT_KEY),
+  ]);
+  return {
+    receiving_domain: normalizeDomainName(receivingDomain),
+    wildcard_mode: normalizeWildcardMode(wildcardMode),
+    retention_days: normalizeRetentionDays(retentionDays),
+    last_test_sent_at: lastTestSentAt?.trim() ?? '',
+  };
+}
+
+export async function resolveReceiveDomain(db: D1Database): Promise<string> {
+  const configured = normalizeDomainName(await getSetting(db, RECEIVING_DOMAIN_KEY));
+  if (configured) return configured;
+  const row = await db
+    .prepare('SELECT to_addr FROM emails ORDER BY id DESC LIMIT 1')
+    .first<{ to_addr: string }>();
+  const latest = row?.to_addr?.trim() ?? '';
+  const separator = latest.lastIndexOf('@');
+  return separator > 0 && separator < latest.length - 1
+    ? latest.slice(separator + 1).toLowerCase()
+    : '';
+}
+
+export async function setRoutingAndRetentionSettings(
+  db: D1Database,
+  input: {
+    receivingDomain: string;
+    wildcardMode: WildcardMode;
+    retentionDays: number;
+  },
+): Promise<void> {
+  await db.batch([
+    db.prepare(UPSERT_SETTING_SQL).bind(RECEIVING_DOMAIN_KEY, input.receivingDomain),
+    db.prepare(UPSERT_SETTING_SQL).bind(WILDCARD_MODE_KEY, input.wildcardMode),
+    db.prepare(UPSERT_SETTING_SQL).bind(RETENTION_DAYS_KEY, String(input.retentionDays)),
+  ]);
+}
+
+export async function recordLastTestSentAt(db: D1Database, isoTime: string): Promise<void> {
+  await putSetting(db, LAST_TEST_SENT_AT_KEY, isoTime);
+}
+
+export async function getBackfillCursor(db: D1Database): Promise<number> {
+  const raw = await getSetting(db, BACKFILL_CURSOR_KEY);
+  const parsed = Number(raw ?? 0);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+export async function setBackfillCursor(db: D1Database, cursor: number): Promise<void> {
+  await putSetting(db, BACKFILL_CURSOR_KEY, String(Math.max(0, Math.floor(cursor))));
 }
 
 export async function getMcpSettings(db: D1Database): Promise<McpSettings> {

@@ -1,9 +1,10 @@
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { authMiddleware, authRoutes } from '../src/api/auth';
+import { resetLoginRateLimitsForTests } from '../src/auth/rate-limit';
 import { hashSessionToken } from '../src/auth/session';
 import { verifyAdminPassword } from '../src/auth/token';
-import { mailDomainFromAddress, settingsRoutes } from '../src/api/settings';
+import { mailDomainFromAddress, normalizeOpenAiBaseUrl, settingsRoutes } from '../src/api/settings';
 import type { Env } from '../src/types';
 
 const PASSWORD = 'correct-horse-42';
@@ -12,6 +13,10 @@ let sessionHash = '';
 
 beforeAll(async () => {
   sessionHash = await hashSessionToken(SESSION_TOKEN, PASSWORD);
+});
+
+beforeEach(() => {
+  resetLoginRateLimitsForTests();
 });
 
 describe('admin authentication', () => {
@@ -300,6 +305,101 @@ describe('admin authentication', () => {
     }, { DB: database.db, ADMIN_PASSWORD: PASSWORD } as Env);
     expect(response.status).toBe(404);
     expect(database.statements).toEqual([]);
+  });
+
+  it('masks stored OpenAI API Keys, preserves blank updates, and rejects unsafe base URLs', async () => {
+    const database = fakeDatabase({
+      settings: {
+        ai_config: JSON.stringify({
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          base_url: 'https://api.openai.com/v1',
+          api_key: 'sk-super-secret-9876',
+        }),
+      },
+    });
+
+    const getRes = await settingsRoutes.request('/', {}, { DB: database.db } as Env);
+    const getBody = await getRes.json<{
+      ai: { provider: string; api_key_configured: boolean; api_key_hint: string; api_key?: string };
+    }>();
+    expect(getBody.ai).toEqual({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      base_url: 'https://api.openai.com/v1',
+      api_key_configured: true,
+      api_key_hint: '••••9876',
+    });
+    expect(JSON.stringify(getBody)).not.toContain('sk-super-secret-9876');
+
+    // Blank api_key preserves existing stored key
+    const updateRes = await settingsRoutes.request('/ai', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
+        base_url: 'https://gateway.example.com/v1/',
+        api_key: '',
+      }),
+    }, { DB: database.db } as Env);
+    expect(updateRes.status).toBe(200);
+    const saved = database.statements.find(({ query, values }) => (
+      query.includes('INSERT INTO settings') && values[0] === 'ai_config'
+    ));
+    expect(JSON.parse(String(saved?.values[1]))).toEqual({
+      provider: 'openai',
+      model: 'gpt-4.1-mini',
+      base_url: 'https://gateway.example.com/v1',
+      api_key: 'sk-super-secret-9876',
+    });
+
+    // Reject HTTP and private IP base URLs
+    expect(() => normalizeOpenAiBaseUrl('http://api.openai.com/v1')).toThrow('HTTPS');
+    expect(() => normalizeOpenAiBaseUrl('https://127.0.0.1/v1')).toThrow('公开 HTTPS 域名');
+    expect(() => normalizeOpenAiBaseUrl('https://localhost:8080/v1')).toThrow('公开 HTTPS 域名');
+  });
+
+  it('rate-limits repeated failed login attempts per IP without further D1 audit writes', async () => {
+    const database = fakeDatabase({});
+    const ipHeaders = {
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.77',
+    };
+
+    for (let i = 0; i < 5; i += 1) {
+      const res = await authRoutes.request('/login', {
+        method: 'POST',
+        headers: ipHeaders,
+        body: JSON.stringify({ password: 'wrong-password-attempt' }),
+      }, { DB: database.db, ADMIN_PASSWORD: PASSWORD } as Env);
+      expect(res.status).toBe(401);
+    }
+
+    const statementsBeforeLockout = database.statements.length;
+    const blocked = await authRoutes.request('/login', {
+      method: 'POST',
+      headers: ipHeaders,
+      body: JSON.stringify({ password: PASSWORD }),
+    }, { DB: database.db, ADMIN_PASSWORD: PASSWORD } as Env);
+
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get('Retry-After'))).toBeGreaterThan(0);
+    expect(database.statements.length).toBe(statementsBeforeLockout);
+  });
+
+  it('revokes other admin sessions while keeping the current session', async () => {
+    const database = fakeDatabase({ validSessionHash: sessionHash });
+    const response = await authRoutes.request('/logout-others', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${SESSION_TOKEN}` },
+    }, { DB: database.db, ADMIN_PASSWORD: PASSWORD } as Env);
+
+    expect(response.status).toBe(200);
+    const deletion = database.statements.find(({ query }) => (
+      query.includes('DELETE FROM admin_sessions WHERE token_hash <> ?')
+    ));
+    expect(deletion?.values[0]).toBe(sessionHash);
   });
 });
 

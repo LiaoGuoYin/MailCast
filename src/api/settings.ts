@@ -1,13 +1,21 @@
 import { Hono } from 'hono';
+import { countActiveAdminSessions } from '../auth/session';
 import { isUniqueConstraintError } from '../d1';
 import {
   getAiConfig,
+  getPublicAiConfig,
   getPublicEmailDeliveryConfig,
   getEmailSenderAddress,
   getEmailSenderConfig,
+  getRoutingAndRetentionSettings,
+  normalizeDomainName,
+  normalizeRetentionDays,
+  normalizeWildcardMode,
   putSetting,
+  recordLastTestSentAt,
   selectedSenderAddress,
   setEmailSenderSettings,
+  setRoutingAndRetentionSettings,
 } from '../settings';
 import { getTelegramBot, listTelegramBots, normalizeTelegramBotId } from '../telegram/bots';
 import {
@@ -56,11 +64,74 @@ function validateBotName(value: unknown): string | null {
   return null;
 }
 
+export function normalizeOpenAiBaseUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error('请输入有效的 API Base URL');
+  }
+  if (url.protocol !== 'https:') {
+    throw new Error('API Base URL 必须使用 HTTPS，避免明文传输 API Key');
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error('API Base URL 不能包含账号、查询参数或片段');
+  }
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !hostname
+    || hostname === 'localhost'
+    || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)
+    || hostname.includes(':')
+    || hostname.endsWith('.localhost')
+    || hostname.endsWith('.local')
+    || hostname.endsWith('.internal')
+  ) {
+    throw new Error('API Base URL 请使用公开 HTTPS 域名，不支持本机或 IP 地址');
+  }
+  url.pathname = url.pathname.replace(/\/+$/, '');
+  return url.toString().replace(/\/$/, '');
+}
+
+async function fetchStorageOverview(db: D1Database): Promise<{
+  email_count: number;
+  sent_count: number;
+  approx_bytes: number;
+}> {
+  const row = await db.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM emails) AS email_count,
+      (SELECT COUNT(*) FROM sent_emails) AS sent_count,
+      (SELECT COALESCE(SUM(length(text_body) + length(html_body) + length(raw_body)), 0) FROM emails) AS approx_bytes
+  `).first<{ email_count: number; sent_count: number; approx_bytes: number }>();
+
+  return {
+    email_count: Number(row?.email_count) || 0,
+    sent_count: Number(row?.sent_count) || 0,
+    approx_bytes: Number(row?.approx_bytes) || 0,
+  };
+}
+
 settingsRoutes.get('/', async (c) => {
-  const [ai, emailSender, emailDelivery] = await Promise.all([
-    getAiConfig(c.env.DB),
+  const [ai, emailSender, emailDelivery, routing, storage, activeSessions] = await Promise.all([
+    getPublicAiConfig(c.env.DB),
     getEmailSenderConfig(c.env.DB, c.env.EMAIL_FROM_ADDRESS),
     getPublicEmailDeliveryConfig(c.env.DB),
+    getRoutingAndRetentionSettings(c.env.DB).catch(() => ({
+      receiving_domain: '',
+      wildcard_mode: 'always' as const,
+      retention_days: 0,
+      last_test_sent_at: '',
+    })),
+    fetchStorageOverview(c.env.DB).catch(() => ({
+      email_count: 0,
+      sent_count: 0,
+      approx_bytes: 0,
+    })),
+    countActiveAdminSessions(c.env.DB).catch(() => 0),
   ]);
   const selectedAddress = selectedSenderAddress(emailSender);
   return c.json({
@@ -70,8 +141,63 @@ settingsRoutes.get('/', async (c) => {
       ...emailDelivery,
       binding_configured: Boolean(c.env.EMAIL),
     },
-    mail_domain: mailDomainFromAddress(selectedAddress),
+    routing,
+    storage,
+    mail_domain: routing.receiving_domain || mailDomainFromAddress(selectedAddress),
+    active_sessions: activeSessions,
   });
+});
+
+settingsRoutes.put('/routing', async (c) => {
+  const body = await c.req.json<{
+    receiving_domain?: unknown;
+    wildcard_mode?: unknown;
+    retention_days?: unknown;
+  }>().catch(() => null);
+  if (!body || typeof body !== 'object') {
+    return c.json({ error: '无效的请求格式' }, 400);
+  }
+
+  const rawDomain = typeof body.receiving_domain === 'string' ? body.receiving_domain.trim() : '';
+  const receivingDomain = normalizeDomainName(rawDomain);
+  if (rawDomain && !receivingDomain) {
+    return c.json({ error: '请输入有效的收件域名（例如 example.com）' }, 400);
+  }
+
+  if (
+    body.wildcard_mode !== undefined
+    && body.wildcard_mode !== 'always'
+    && body.wildcard_mode !== 'fallback'
+  ) {
+    return c.json({ error: '通配规则模式无效' }, 400);
+  }
+  const wildcardMode = normalizeWildcardMode(
+    typeof body.wildcard_mode === 'string' ? body.wildcard_mode : 'always',
+  );
+  const retentionDays = normalizeRetentionDays(body.retention_days);
+
+  await setRoutingAndRetentionSettings(c.env.DB, {
+    receivingDomain,
+    wildcardMode,
+    retentionDays,
+  });
+
+  await safeRecordAuditLog(c.env.DB, {
+    category: 'settings',
+    action: 'settings.routing.update',
+    status: 'success',
+    actor: 'admin',
+    targetType: 'routing_settings',
+    summary: '已更新收件域名、通配策略与数据保留设置',
+    details: {
+      receiving_domain: receivingDomain,
+      wildcard_mode: wildcardMode,
+      retention_days: retentionDays,
+    },
+    ipAddress: requestIp(c.req.raw),
+  });
+
+  return c.json({ success: true });
 });
 
 settingsRoutes.put('/email-sender', async (c) => {
@@ -82,7 +208,7 @@ settingsRoutes.put('/email-sender', async (c) => {
     clear_resend_api_key?: boolean;
   }>();
   if (!body.provider || !EMAIL_PROVIDERS.includes(body.provider as EmailProvider)) {
-    return c.json({ error: 'provider must be one of: resend, cloudflare' }, 400);
+    return c.json({ error: '发送服务无效，请选择 Resend 或 Cloudflare Email Sending' }, 400);
   }
   if (body.clear_resend_api_key && body.resend_api_key?.trim()) {
     return c.json({ error: '不能同时填写并清除 Resend API Key' }, 400);
@@ -138,11 +264,17 @@ settingsRoutes.post('/email-sender/test', async (c) => {
   let provider;
   let fromAddress;
   try {
-    provider = await resolveOutboundEmailProvider(c.env);
+    const [resolvedProvider, latestAddr, routingSettings] = await Promise.all([
+      resolveOutboundEmailProvider(c.env),
+      latestReceivingAddress(c.env.DB),
+      getRoutingAndRetentionSettings(c.env.DB).catch(() => null),
+    ]);
+    provider = resolvedProvider;
+    const fallbackReceiveAddr = latestAddr || (routingSettings?.receiving_domain ? `test@${routingSettings.receiving_domain}` : '');
     fromAddress = await getEmailSenderAddress(
       c.env.DB,
       c.env.EMAIL_FROM_ADDRESS,
-      await latestReceivingAddress(c.env.DB),
+      fallbackReceiveAddr,
     );
   } catch (error) {
     return c.json({ error: errorDescription(error, '邮件发送尚未配置') }, 400);
@@ -174,6 +306,7 @@ settingsRoutes.post('/email-sender/test', async (c) => {
     return c.json({ error: `发送失败：${description}`, from_address: fromAddress }, 502);
   }
 
+  await recordLastTestSentAt(c.env.DB, new Date().toISOString()).catch(() => undefined);
   await safeRecordAuditLog(c.env.DB, {
     ...audit,
     status: 'success',
@@ -189,30 +322,50 @@ settingsRoutes.put('/ai', async (c) => {
     model?: string;
     base_url?: string;
     api_key?: string;
+    clear_api_key?: boolean;
   }>();
 
   if (!body.provider || !PROVIDERS.includes(body.provider as AiProvider)) {
-    return c.json({ error: 'provider must be one of: none, workers-ai, openai' }, 400);
+    return c.json({ error: '模型来源无效，请选择不启用、Workers AI 或 OpenAI 兼容接口' }, 400);
   }
-  if (body.provider === 'openai' && !body.api_key?.trim()) {
-    return c.json({ error: 'api_key is required for the openai provider' }, 400);
+  if (body.clear_api_key && body.api_key?.trim()) {
+    return c.json({ error: '不能同时填写并清除 API Key' }, 400);
   }
-  if (body.base_url && !/^https?:\/\//.test(body.base_url.trim())) {
-    return c.json({ error: 'base_url must start with http(s)://' }, 400);
+
+  let baseUrl = '';
+  try {
+    baseUrl = normalizeOpenAiBaseUrl(body.base_url ?? '');
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : 'API Base URL 无效' }, 400);
+  }
+
+  const existing = await getAiConfig(c.env.DB);
+  const nextApiKey = body.clear_api_key
+    ? ''
+    : (body.api_key?.trim() || existing.api_key.trim());
+
+  if (body.provider === 'openai' && !nextApiKey) {
+    return c.json({ error: '启用 OpenAI 兼容接口需要填写 API Key' }, 400);
   }
 
   const config = {
     provider: body.provider as AiProvider,
     model: body.model?.trim() ?? '',
-    base_url: body.base_url?.trim() ?? '',
-    api_key: body.api_key?.trim() ?? '',
+    base_url: baseUrl,
+    api_key: nextApiKey,
   };
 
   await putSetting(c.env.DB, 'ai_config', JSON.stringify(config));
   await safeRecordAuditLog(c.env.DB, {
     category: 'settings', action: 'settings.ai.update', status: 'success', actor: 'admin',
     targetType: 'ai_config', summary: `AI 摘要与验证码识别配置已更新为 ${config.provider}`,
-    details: { provider: config.provider, model: config.model, base_url: config.base_url },
+    details: {
+      provider: config.provider,
+      model: config.model,
+      base_url: config.base_url,
+      api_key_updated: Boolean(body.api_key?.trim()),
+      api_key_cleared: Boolean(body.clear_api_key),
+    },
     ipAddress: requestIp(c.req.raw),
   });
   return c.json({ success: true });

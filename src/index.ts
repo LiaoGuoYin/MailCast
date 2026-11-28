@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { cors } from 'hono/cors';
 import { handleEmail } from './email/handler';
 import { authMiddleware, authRoutes } from './api/auth';
 import { emailRoutes } from './api/emails';
@@ -16,12 +15,29 @@ import type { Env } from './types';
 
 type AppBindings = { Bindings: Env };
 
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
 export const app = new Hono<AppBindings>();
 
-// MCP endpoint (outside /api/* so it does not inherit wildcard CORS or admin session middleware)
+// MCP endpoint (outside /api/* so it uses its own stateless Agent Token auth and origin checks)
 app.route('/mcp', mcpRoutes);
 
-app.use('/api/*', cors());
+app.use('/api/*', async (c, next) => {
+  c.header('Cache-Control', 'no-store');
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('X-Frame-Options', 'DENY');
+  c.header('Referrer-Policy', 'no-referrer');
+
+  const origin = c.req.header('Origin');
+  if (origin) {
+    const requestOrigin = new URL(c.req.url).origin;
+    if (origin !== requestOrigin && !SAFE_METHODS.has(c.req.method.toUpperCase())) {
+      return c.json({ error: '禁止跨站请求' }, 403);
+    }
+  }
+
+  await next();
+});
 app.route('/api/auth', authRoutes);
 app.route('/api/meta', metaRoutes);
 

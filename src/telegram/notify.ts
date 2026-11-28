@@ -21,6 +21,7 @@ export interface TelegramBotIdentity {
 
 const MAX_LENGTH = 4096;
 const MAX_ERROR_DESCRIPTION_LENGTH = 500;
+const TELEGRAM_TIMEOUT_MS = 10_000;
 
 export class TelegramApiError extends Error {
   constructor(
@@ -96,9 +97,10 @@ async function callTelegramApi(
 ): Promise<{ resp: Response; body: unknown }> {
   let resp: Response;
   try {
-    resp = init
-      ? await fetch(`https://api.telegram.org/bot${botToken}/${method}`, init)
-      : await fetch(`https://api.telegram.org/bot${botToken}/${method}`);
+    resp = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      ...init,
+      signal: init?.signal ?? AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+    });
   } catch {
     console.error(JSON.stringify({ message: `Telegram ${method} request failed` }));
     throw new TelegramApiError(null, '无法连接 Telegram API', null);

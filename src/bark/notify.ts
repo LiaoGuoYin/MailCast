@@ -6,6 +6,7 @@ import {
 
 export const BARK_TITLE_BYTE_LIMIT = 200;
 export const BARK_BODY_BYTE_LIMIT = 3000;
+const BARK_TIMEOUT_MS = 10_000;
 
 const textEncoder = new TextEncoder();
 
@@ -96,6 +97,7 @@ export async function sendBarkPush(
   const response = await fetch(`${normalizeBarkServerUrl(serverUrl)}/push`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    signal: AbortSignal.timeout(BARK_TIMEOUT_MS),
     body: JSON.stringify({
       device_key: deviceKey,
       title,

@@ -3,16 +3,34 @@ export interface Env extends WorkerBindings {
   EMAIL?: SendEmail;
   /** Optional sender override; the web setting wins and the receiving domain is the fallback. */
   EMAIL_FROM_ADDRESS?: string;
+  /** Optional emergency forward target if D1 storage completely fails on inbound reception. */
+  FALLBACK_EMAIL_ADDRESS?: string;
 }
 
 export type AiProvider = 'none' | 'workers-ai' | 'openai';
 export type EmailProvider = 'resend' | 'cloudflare';
+export type WildcardMode = 'always' | 'fallback';
 
 export interface AiConfig {
   provider: AiProvider;
   model: string;
   base_url: string;
   api_key: string;
+}
+
+export interface PublicAiConfig {
+  provider: AiProvider;
+  model: string;
+  base_url: string;
+  api_key_configured: boolean;
+  api_key_hint: string;
+}
+
+export interface EmailAttachmentMeta {
+  filename: string;
+  mime_type: string;
+  size: number;
+  disposition: 'attachment' | 'inline';
 }
 
 export interface EmailRecord {
@@ -29,6 +47,12 @@ export interface EmailRecord {
   raw_truncated: number;
   downstream_recorded: number;
   is_read: number;
+  snippet?: string;
+  ai_code?: string;
+  ai_summary?: string;
+  attachment_count?: number;
+  attachments_json?: string;
+  inline_cid_json?: string;
   created_at: string;
 }
 

@@ -26,7 +26,10 @@ describe('Telegram notifications', () => {
       id: '123456789',
       username: 'inbox_bot',
     });
-    expect(fetchMock).toHaveBeenCalledWith('https://api.telegram.org/bot123:secret-value/getMe');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.telegram.org/bot123:secret-value/getMe',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
   it('fails before making a request when the bot token is missing', async () => {
@@ -99,7 +102,7 @@ describe('Telegram notifications', () => {
   it('strips leaked CSS and prefers AI summary when available', () => {
     const cleanedFallback = formatTgNotification({
       from: 'notification@bnesim.com',
-      to: 'i@liaoguoyin.com',
+      to: 'i@example.com',
       subject: 'Thanks, your eSIM is ready',
       body: '*{box-sizing: border-box;} @media (max-width:620px){.a{display:none;}}\n\nYour eSIM is ready to install.',
     });
@@ -110,7 +113,7 @@ describe('Telegram notifications', () => {
 
     const withSummary = formatTgNotification({
       from: 'notification@bnesim.com',
-      to: 'i@liaoguoyin.com',
+      to: 'i@example.com',
       subject: 'Thanks, your eSIM is ready',
       body: 'Long body text',
       summary: 'BNESIM 通知您的 eSIM 已准备就绪，可前往 App 扫码安装。',

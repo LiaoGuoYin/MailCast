@@ -51,6 +51,31 @@ describe('email text extraction and cleaning', () => {
 
     const cleaned = cleanPlainText(truncated);
     expect(cleaned).toBe('BNESIM | Your eSIM is ready!');
+
+    const flatTruncated = [
+      'Your code is 492817',
+      '.header { color: red; font-size: 12px; }',
+      'td[style*="background-color: #f5f5f5"],',
+      '  [st…',
+    ].join('\n');
+    expect(cleanPlainText(flatTruncated)).toBe('Your code is 492817');
+  });
+
+  it('processes adversarial repeated [style fragments in linear time without ReDoS', () => {
+    const adversarial = [
+      'Hello world',
+      '.x { color: red; font-size: 12px; }',
+      `a[style${' [style'.repeat(80)}`,
+      'x!',
+    ].join('\n');
+
+    const started = performance.now();
+    const cleaned = extractCleanEmailText({ text_body: adversarial });
+    const elapsedMs = performance.now() - started;
+
+    expect(elapsedMs).toBeLessThan(50);
+    expect(cleaned).toContain('Hello world');
+    expect(cleaned).toContain('x!');
   });
 
   it('prefers clean HTML extraction when text_body is polluted with leaked CSS', () => {

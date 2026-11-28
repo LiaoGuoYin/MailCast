@@ -3,6 +3,7 @@ import { requestIp } from '../audit';
 import { touchAgentTokenUsage, verifyAgentToken } from '../auth/agent-token';
 import { getMcpSettings } from '../settings';
 import type { Env } from '../types';
+import { APP_VERSION } from '../version';
 import {
   executeMcpTool,
   findToolDefinition,
@@ -18,7 +19,7 @@ const SUPPORTED_PROTOCOL_VERSIONS = [
   '2024-11-05',
 ] as const;
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
-const SERVER_INFO = { name: 'mailcast', version: '0.1.0' };
+const SERVER_INFO = { name: 'mailcast', version: APP_VERSION };
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -80,6 +81,9 @@ export function createMcpRoutes(options: CreateMcpRoutesOptions = {}) {
   const mcp = new Hono<{ Bindings: Env }>();
 
   mcp.all('/', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+
     if (!isOriginAllowed(c.req.raw)) {
       return c.json({ error: 'Forbidden origin' }, 403);
     }

@@ -1,8 +1,14 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { metaRoutes, parseVersionTag } from '../src/api/meta';
 import type { Env } from '../src/types';
+import { APP_VERSION } from '../src/version';
 
 describe('app metadata', () => {
+  it('keeps APP_VERSION synchronized with package.json', () => {
+    const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
+    expect(APP_VERSION).toBe(pkg.version);
+  });
   it('parses a tagged MailCast deployment', () => {
     expect(parseVersionTag('mailcast-v0.1.0-3c63981241ee')).toEqual({
       app_version: '0.1.0',

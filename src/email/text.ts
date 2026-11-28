@@ -210,6 +210,15 @@ const CSS_VALUE_HINT_RE = /!important\b|\b\d+(?:\.\d+)?(?:px|pt|em|rem|vh|vw|%)\
 
 export const DEFAULT_TG_SUMMARY_MAX_CHARS = 600;
 export const DEFAULT_BARK_SUMMARY_MAX_CHARS = 400;
+const MAX_HTML_CLEAN_CHARS = 256 * 1024;
+const MAX_TEXT_CLEAN_CHARS = 128 * 1024;
+
+function sliceSafeChars(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const sliced = value.slice(0, maxChars);
+  const last = sliced.charCodeAt(sliced.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? sliced.slice(0, -1) : sliced;
+}
 
 export function decodeHtmlEntities(value: string): string {
   if (!value.includes('&')) return value;
@@ -287,6 +296,7 @@ function findTagEnd(html: string, start: number): number {
  */
 export function htmlToCleanText(html: string): string {
   if (!html) return '';
+  html = sliceSafeChars(html, MAX_HTML_CLEAN_CHARS);
 
   const chunks: string[] = [];
   let i = 0;
@@ -624,13 +634,50 @@ function findCssSelectorStart(text: string, openBrace: number): number {
   return start;
 }
 
+function stripTrailingSelectorFragment(text: string): string {
+  const lines = text.split('\n');
+  let end = lines.length - 1;
+  while (end >= 0 && !lines[end].trim()) end -= 1;
+  if (end < 0) return text;
+
+  let cutFrom = end + 1;
+  let sawStyleAttr = false;
+  for (let idx = end; idx >= 0; idx -= 1) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed || trimmed.includes('{') || trimmed.includes('}')) break;
+
+    if (idx === end && /^\[[a-zA-Z0-9_-]*…$/.test(trimmed)) {
+      cutFrom = idx;
+      continue;
+    }
+
+    const lower = trimmed.toLowerCase();
+    const bracketIdx = lower.indexOf('[style');
+    if (
+      bracketIdx !== -1
+      && /^[a-z0-9_.*#>+\-~\s,]*$/.test(lower.slice(0, bracketIdx))
+      && /^\[style(?:\s*[\]=*^$~|]|…|$)/.test(lower.slice(bracketIdx))
+    ) {
+      sawStyleAttr = true;
+      cutFrom = idx;
+      continue;
+    }
+    break;
+  }
+
+  if (!sawStyleAttr || cutFrom > end) return text;
+  return `${lines.slice(0, cutFrom).join('\n')}\n`;
+}
+
 /**
  * Remove leaked CSS blocks (both @media/@supports nested blocks and regular
  * `selector { prop: val; }` rules) from plain-text email bodies where the
  * sender naively stripped HTML tags without stripping <style> contents.
  */
 export function stripLeakedCss(text: string): string {
-  if (!text || (!text.includes('{') && !text.includes('@'))) return text;
+  if (!text) return text;
+  text = sliceSafeChars(text, MAX_TEXT_CLEAN_CHARS);
+  if (!text.includes('{') && !text.includes('@')) return text;
 
   let result = text.replace(CSS_AT_RULE_INLINE_RE, '\n');
   let strippedAny = result !== text;
@@ -721,9 +768,10 @@ export function stripLeakedCss(text: string): string {
   result = out;
 
   // 3. If CSS was stripped and only a truncated trailing selector fragment remains
-  // (e.g. `td[style*="background-color: #f5f5f5"], [st…`), remove that tail too.
+  // (e.g. `td[style*="background-color: #f5f5f5"], [st…`), remove that tail in O(n)
+  // without nested quantifier backtracking.
   if (strippedAny) {
-    result = result.replace(/(?:^|\n)[ \t]*(?:[a-zA-Z0-9_.*#>-]*\[style[^\n]*,?\s*)+\[?[a-zA-Z0-9_-]*…?\s*$/g, '\n');
+    result = stripTrailingSelectorFragment(result);
   }
 
   return result;

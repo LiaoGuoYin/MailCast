@@ -24,6 +24,7 @@ const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 const DEFAULT_OPENAI_BASE = 'https://api.openai.com/v1';
 const AI_INPUT_MAX_CHARS = 6000;
 const AI_SUMMARY_MAX_CHARS = 400;
+const OPENAI_TIMEOUT_MS = 12_000;
 
 function resolvedModel(config: AiConfig): string {
   if (config.provider === 'workers-ai') return config.model || DEFAULT_WORKERS_AI_MODEL;
@@ -141,6 +142,7 @@ async function runAiAnalysis(
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${config.api_key}`,
       },
+      signal: AbortSignal.timeout(OPENAI_TIMEOUT_MS),
       body: JSON.stringify({
         model: resolvedModel(config),
         messages,

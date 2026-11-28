@@ -37,6 +37,30 @@ export async function deleteAdminSession(db: D1Database, token: string, password
     .run();
 }
 
+export async function deleteOtherAdminSessions(
+  db: D1Database,
+  keepToken: string,
+  password: string,
+): Promise<number> {
+  const now = new Date().toISOString();
+  if (!SESSION_TOKEN_RE.test(keepToken)) {
+    const res = await db.prepare('DELETE FROM admin_sessions').run();
+    return res.meta.changes ?? 0;
+  }
+  const keepHash = await hashSessionToken(keepToken, password);
+  const res = await db.prepare(
+    'DELETE FROM admin_sessions WHERE token_hash <> ? OR expires_at <= ?',
+  ).bind(keepHash, now).run();
+  return res.meta.changes ?? 0;
+}
+
+export async function countActiveAdminSessions(db: D1Database): Promise<number> {
+  const row = await db.prepare(
+    'SELECT COUNT(*) AS count FROM admin_sessions WHERE expires_at > ?',
+  ).bind(new Date().toISOString()).first<{ count: number }>();
+  return row?.count ?? 0;
+}
+
 export async function hashSessionToken(token: string, password: string): Promise<string> {
   // Bind sessions to the deployed Secret without storing a reusable password verifier in D1.
   // A different Secret invalidates old sessions without a cross-instance rotation race.
