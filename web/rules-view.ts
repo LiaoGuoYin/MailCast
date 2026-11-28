@@ -1,6 +1,6 @@
 import type {
   BarkRule, ChannelKey, ChannelRule, DownstreamStatus, ForwardRule, RuleActivity, SettingsResponse, SetupStatus,
-  TgRule,
+  TgRule, WildcardMode,
 } from './api-types.js';
 import { $, ApiError, CHANNELS, ICONS, api, barkEndpointOptions, closeModal, confirmDialog, copyText } from './app.js';
 import { emailDestinationOptions, emptyStateHtml, errorDetails, errorMessage, errorStateHtml, escapeHtml } from './app.js';
@@ -38,6 +38,7 @@ function isChannelKey(value: string): value is ChannelKey {
 const rulesView = (() => {
   let seq = 0;
   let mailDomain = '';
+  let wildcardMode: WildcardMode = 'always';
   const byId = new Map<string, ChannelRule>();
   // Survives reloads so toggling or deleting an outlet keeps its route open.
   const expandedPrefixes = new Set<string>();
@@ -72,7 +73,7 @@ const rulesView = (() => {
         api<BarkRule[]>(CHANNELS.bark.endpoint),
         loadTelegramBotCatalog(),
         loadDestinationCatalogs(),
-        optional(api<SettingsResponse>('/settings'), { mail_domain: '' }),
+        optional(api<SettingsResponse>('/settings'), { mail_domain: '' } as Partial<SettingsResponse>),
         // Status lights are a bonus: a failed activity query must not hide the routes.
         optional(api<RuleActivity>('/rules/activity'), { deliveries: [], prefixes: [] }),
         optional(api<SetupStatus>('/setup'), null),
@@ -80,6 +81,7 @@ const rulesView = (() => {
       // The receiving domain is what the customer types into sign-up forms, so
       // prefer it over the sender domain, which may be a sending subdomain.
       mailDomain = setup?.receiving?.domain || settings.mail_domain || '';
+      wildcardMode = settings.routing?.wildcard_mode === 'fallback' ? 'fallback' : 'always';
       activity = routingActivity;
       rules = [
         ...forwardRules.map((rule) => ({ ...rule, channel: 'forward' as const })),
@@ -133,7 +135,11 @@ const rulesView = (() => {
   }
 
   function routeMeta(route: Route) {
-    if (route.wildcard) return '与每个地址的专属规则同时生效';
+    if (route.wildcard) {
+      return wildcardMode === 'fallback'
+        ? '仅在未命中专属规则时兜底'
+        : '与每个地址的专属规则同时生效';
+    }
     if (!route.lastReceivedAt) return '尚未收到邮件';
     return `最近收信 ${relTime(route.lastReceivedAt)} · 共 ${route.emailCount} 封`;
   }
@@ -166,7 +172,7 @@ const rulesView = (() => {
     lastActivity = activity || {};
     byId.clear();
     for (const rule of rules) byId.set(keyOf(rule), rule);
-    const routes = buildRoutingTable(rules, activity);
+    const routes = buildRoutingTable(rules, activity, wildcardMode);
     const subtitle = document.querySelector('#routes-subtitle');
     if (subtitle) {
       subtitle.textContent = mailDomain
@@ -212,7 +218,7 @@ const rulesView = (() => {
         <div class="route-body" id="${bodyId}" ${expanded ? '' : 'hidden'}>
           ${route.own.length ? `<div class="rule-group-list" role="list">${route.own.map((outlet) => renderRuleRow(byId.get(outlet.key)!, outlet)).join('')}</div>` : ''}
           ${route.inherited.length ? `<p class="route-note">另有 ${route.inherited.length} 个出口来自 <code>*</code> 规则，在「其他所有地址」中管理。</p>` : ''}
-          ${route.wildcard ? '<p class="route-note">发往任何地址的邮件都会送到这里，同时也会送到该地址自己的出口。</p>' : ''}
+          ${route.wildcard ? `<p class="route-note">${wildcardMode === 'fallback' ? '当前为兜底模式：只有未命中专属规则的地址才会转发到这里。' : '发往任何地址的邮件都会送到这里，同时也会送到该地址自己的出口。'}</p>` : ''}
           <button type="button" class="btn btn-sm route-add" data-add-prefix="${escapeHtml(route.prefix)}">${ICONS.plus}添加出口</button>
         </div>
       </section>`;
@@ -246,9 +252,8 @@ const rulesView = (() => {
   function renderRuleRow(rule: ChannelRule, outlet: RouteOutlet) {
       const key = keyOf(rule);
       const channel = CHANNELS[rule.channel];
-      const testButton = rule.channel === 'tg' || rule.channel === 'bark'
-        ? `<button class="icon-btn" data-test="${key}" title="发送测试消息" aria-label="发送测试消息">${ICONS.send}</button>`
-        : '';
+      const testTitle = rule.channel === 'forward' ? '发送测试邮件' : '发送测试消息';
+      const testButton = `<button class="icon-btn" data-test="${key}" title="${testTitle}" aria-label="${testTitle}">${ICONS.send}</button>`;
       return `
         <article class="rule-group-row${rule.enabled ? '' : ' is-disabled'}" data-id="${key}" role="listitem">
           <div class="rule-group-channel"><span class="channel-badge channel-${rule.channel}">${escapeHtml(channel.label)}</span></div>
@@ -284,23 +289,53 @@ const rulesView = (() => {
     return '请根据 Telegram 原始返回检查当前规则选择的 Bot、Chat ID、会话状态和 Bot 权限。';
   }
 
+  function ruleErrorHelp(rule: ChannelRule, description: string) {
+    if (rule.channel === 'tg') return telegramErrorHelp(description);
+    if (rule.channel === 'forward') {
+      const value = description.toLowerCase();
+      if (value.includes('not verified')) {
+        return '发件域名尚未通过验证，或发件地址与已验证的域名不一致。请前往「设置 → 邮件发送」核对发件地址与 DNS 验证状态。';
+      }
+      if (value.includes('api key') || value.includes('unauthorized')) {
+        return '邮件发送服务的 API Key 无效或权限受限，请前往「设置 → 邮件发送」更新 API Key。';
+      }
+      return '请前往「设置 → 邮件发送」检查发送服务配置、发件域名验证状态及目标邮箱地址。';
+    }
+    return '请前往「推送目标 → Bark」核对 Device Key 与 HTTPS Server 地址是否可访问。';
+  }
+
   function showTestError(error: unknown, rule: ChannelRule) {
-    const telegram = errorDetails(error)?.telegram;
-    const description = telegram?.description || errorMessage(error);
-    const errorCode = telegram?.error_code ?? '—';
+    const details = errorDetails(error);
+    const provider = rule.channel === 'tg'
+      ? details?.telegram
+      : rule.channel === 'bark'
+        ? details?.bark
+        : details?.email;
+    const description = provider?.description || errorMessage(error);
+    const errorCode = provider?.error_code ?? provider?.code ?? '—';
     const status = error instanceof ApiError ? error.status : undefined;
-    const httpStatus = telegram?.http_status ?? status ?? '—';
-    const target = CHANNELS[rule.channel].targetOf(rule);
+    const httpStatus = provider?.http_status ?? status ?? '—';
+    const target = CHANNELS[rule.channel].targetOf(rule) || '';
+    const titleLabel = rule.channel === 'tg'
+      ? 'Telegram 测试失败'
+      : rule.channel === 'bark'
+        ? 'Bark 测试失败'
+        : '邮件转发测试失败';
+    const rawLabel = rule.channel === 'tg'
+      ? 'Telegram 原始返回'
+      : rule.channel === 'bark'
+        ? 'Bark 原始返回'
+        : '邮件服务返回';
     const copyValue = [
       `规则: ${rule.prefix} → ${target}`,
       `HTTP 状态: ${httpStatus}`,
-      `Telegram 错误码: ${errorCode}`,
-      `Telegram 返回: ${description}`,
+      `错误码: ${errorCode}`,
+      `返回详情: ${description}`,
     ].join('\n');
 
     const overlay = openModal(`
       <div class="modal-header">
-        <div class="telegram-error-title">${ICONS.alert}<h3 class="modal-title">Telegram 测试失败</h3></div>
+        <div class="telegram-error-title">${ICONS.alert}<h3 class="modal-title">${titleLabel}</h3></div>
         <button class="icon-btn" data-act="close" title="关闭" aria-label="关闭">${ICONS.close}</button>
       </div>
       <div class="modal-body">
@@ -310,10 +345,10 @@ const rulesView = (() => {
           <dt>错误码</dt><dd>${escapeHtml(errorCode)}</dd>
         </dl>
         <div class="diagnostic-block">
-          <span class="diagnostic-label">Telegram 原始返回</span>
+          <span class="diagnostic-label">${rawLabel}</span>
           <pre>${escapeHtml(description)}</pre>
         </div>
-        <p class="diagnostic-help">${escapeHtml(telegramErrorHelp(description))}</p>
+        <p class="diagnostic-help">${escapeHtml(ruleErrorHelp(rule, description))}</p>
       </div>
       <div class="modal-footer">
         <button class="btn" data-act="copy-error">${ICONS.copy} 复制错误详情</button>
@@ -518,6 +553,16 @@ const rulesView = (() => {
     else expandedPrefixes.delete(prefix);
   }
 
+  async function refreshActivity() {
+    if (!lastRules.length) return;
+    try {
+      const activity = await api<RuleActivity>('/rules/activity');
+      render(lastRules, activity);
+    } catch (error) {
+      if (!isUnauthorized(error)) console.error('Failed to refresh rule activity', error);
+    }
+  }
+
   function init() {
     graph = mountRoutingGraph($('#rules-graph'), {
       onEdge: (ruleKey) => {
@@ -533,6 +578,12 @@ const rulesView = (() => {
     });
     setView(localStorage.getItem(ROUTES_VIEW_KEY));
     $('#rules-compose-toggle').addEventListener('click', () => openRuleModal());
+    $('#rules-refresh')?.addEventListener('click', async () => {
+      const btn = $('#rules-refresh');
+      btn.classList.add('spinning');
+      await load();
+      btn.classList.remove('spinning');
+    });
 
     stateEl().addEventListener('click', (event) => {
       const target = event.target as Element;
@@ -583,7 +634,7 @@ const rulesView = (() => {
       const testButton = target.closest<HTMLButtonElement>('[data-test]');
       if (testButton) {
         const rule = byId.get(testButton.dataset.test ?? '');
-        if (!rule || (rule.channel !== 'tg' && rule.channel !== 'bark') || testButton.disabled) return;
+        if (!rule || testButton.disabled) return;
         const original = testButton.innerHTML;
         testButton.disabled = true;
         testButton.setAttribute('aria-busy', 'true');
@@ -592,11 +643,12 @@ const rulesView = (() => {
           await api(`${CHANNELS[rule.channel].endpoint}/${rule.id}/test`, { method: 'POST' });
           toast(rule.channel === 'tg'
             ? `已通过 ${rule.bot_name || '所选 Bot'} 发送到 ${rule.chat_id}`
-            : `已向 ${rule.endpoint_name} 发送 Bark 测试通知`, 'success');
+            : rule.channel === 'bark'
+              ? `已向 ${rule.endpoint_name} 发送 Bark 测试通知`
+              : `已向 ${rule.target_email} 发送测试邮件`, 'success');
         } catch (error) {
           if (!isUnauthorized(error)) {
-            if (rule.channel === 'tg') showTestError(error, rule);
-            else toast(`Bark 测试失败：${errorDetails(error)?.bark?.description || errorMessage(error)}`, 'error');
+            showTestError(error, rule);
           }
         } finally {
           testButton.disabled = false;
@@ -633,7 +685,7 @@ const rulesView = (() => {
     });
   }
 
-  return { load, init };
+  return { load, refreshActivity, init };
 })();
 
 export { rulesView };

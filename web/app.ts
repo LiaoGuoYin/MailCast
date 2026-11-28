@@ -46,6 +46,10 @@ const ICONS = {
   chevronRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>',
   shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>',
   mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m2 7 8.97 5.7a2 2 0 0 0 2.06 0L22 7"/></svg>',
+  mailOpen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-6a2 2 0 0 1 2.4 0l8 6Z"/><path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10"/></svg>',
+  download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>',
+  sparkles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>',
+  paperclip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
   // Same glyphs as the 路由规则 and 日志 nav items, so empty states echo the page.
   route: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M8.5 6h2a3 3 0 0 1 3 3v0a3 3 0 0 0 3 3h-1"/><path d="M8.5 18h2a3 3 0 0 0 3-3v0a3 3 0 0 1 3-3"/></svg>',
   activity: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>',
@@ -112,22 +116,48 @@ async function copyText(text: string, label = '内容'): Promise<void> {
   toast(`${label}已复制`, 'success');
 }
 
+function formatBytes(bytes: number): string {
+  const value = Math.max(0, Number(bytes) || 0);
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) {
+    const kb = value / 1024;
+    return `${kb >= 10 ? Math.round(kb) : kb.toFixed(1)} KB`;
+  }
+  const mb = value / (1024 * 1024);
+  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
+}
+
+function announce(message: string): void {
+  const el = document.querySelector<HTMLElement>('#sr-announcer');
+  if (!el) return;
+  el.textContent = '';
+  requestAnimationFrame(() => { el.textContent = message; });
+}
+
 // Accepts both a list row (preview only) and a full message.
 interface CodeSource {
   subject?: string;
   text_body?: string;
+  snippet?: string;
   body_preview?: string;
   html_body?: string;
+  ai_code?: string;
 }
 
-// Heuristic: pick out a verification code when the mail looks like one
+// Heuristic: prefer AI-extracted code, then pick out a verification code when the mail looks like one
 function extractCode(email: CodeSource): string | null {
-  const text = `${email.subject || ''}\n${email.text_body || email.body_preview || email.html_body || ''}`;
+  const aiCode = String(email.ai_code || '').trim();
+  if (aiCode && /^[A-Za-z0-9-]{4,12}$/.test(aiCode)) return aiCode;
+
+  const text = `${email.subject || ''}\n${email.text_body || email.snippet || email.body_preview || email.html_body || ''}`;
   if (!/(验证码|校验码|动态密码|verification|verify|security code|one[- ]?time|otp|passcode|激活码)/i.test(text)) return null;
   // reject digits that are part of a larger number/IP/date, but allow a
   // sentence-ending "." right after the code
-  const m = text.match(/(?<![\d.-])(\d{4,8})(?!\d|[.-]\d)/);
-  return m ? m[1] : null;
+  const digitMatch = text.match(/(?<![\d.-])(\d{4,8})(?!\d|[.-]\d)/);
+  if (digitMatch) return digitMatch[1];
+
+  const alphaMatch = text.match(/(?<![A-Za-z0-9-])([A-Z0-9]{3,4}-[A-Z0-9]{3,4}|(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,8})(?![A-Za-z0-9-])/);
+  return alphaMatch ? alphaMatch[1] : null;
 }
 
 // ── Toast ──
@@ -154,16 +184,26 @@ function toast(message: string, type: ToastType = 'info'): void {
 // `stack: true` keeps the one underneath instead, so a destination created from
 // inside the rule modal does not throw away the half-filled rule.
 const openOverlays: HTMLDivElement[] = [];
+const modalReturnFocus = new WeakMap<HTMLDivElement, HTMLElement | null>();
+let modalTitleSeq = 0;
 
 function openModal(
   contentHtml: string,
   { small = false, wide = false, fullscreen = false, stack = false } = {},
 ): HTMLDivElement {
   if (!stack) closeAllModals();
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const overlay = document.createElement('div');
   overlay.className = fullscreen ? 'modal-overlay modal-overlay-fullscreen' : 'modal-overlay';
   const sizeClass = small ? ' modal-sm' : fullscreen ? ' modal-fullscreen' : wide ? ' modal-wide' : '';
   overlay.innerHTML = `<div class="modal${sizeClass}" role="dialog" aria-modal="true">${contentHtml}</div>`;
+  const dialog = overlay.querySelector<HTMLElement>('.modal[role="dialog"]');
+  const titleEl = overlay.querySelector<HTMLElement>('.modal-title');
+  if (dialog && titleEl) {
+    if (!titleEl.id) titleEl.id = `modal-title-${++modalTitleSeq}`;
+    dialog.setAttribute('aria-labelledby', titleEl.id);
+  }
+  modalReturnFocus.set(overlay, previousFocus);
   $('#modal-root').appendChild(overlay);
   openOverlays.push(overlay);
 
@@ -178,17 +218,48 @@ function openModal(
 function closeModal() {
   const overlay = openOverlays.pop();
   if (!overlay) return;
+  const returnTarget = modalReturnFocus.get(overlay);
   overlay.dispatchEvent(new CustomEvent('modal-closed'));
   overlay.classList.remove('open');
   setTimeout(() => overlay.remove(), 200);
+  if (returnTarget && returnTarget.isConnected) {
+    returnTarget.focus();
+  }
 }
 
 function closeAllModals() {
   while (openOverlays.length) closeModal();
 }
 
+function modalFocusableElements(root: HTMLElement): HTMLElement[] {
+  const candidates = root.querySelectorAll<HTMLElement>(
+    'a[href], button:not(:disabled), input:not(:disabled):not([hidden]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+  );
+  return [...candidates].filter((el) => !el.closest('[hidden]'));
+}
+
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && openOverlays.length) closeModal();
+  if (!openOverlays.length) return;
+  if (e.key === 'Escape') {
+    closeModal();
+    return;
+  }
+  if (e.key === 'Tab') {
+    const topOverlay = openOverlays[openOverlays.length - 1];
+    const focusables = modalFocusableElements(topOverlay);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    const inside = Boolean(active && topOverlay.contains(active));
+    if (e.shiftKey && (!inside || active === first)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (!inside || active === last)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
 });
 
 function confirmDialog(
@@ -520,7 +591,7 @@ function initDestinationTabs() {
   switchDestinationTab(activeDestinationTab);
 }
 
-function switchTab(name: string, { fromHash = false } = {}): void {
+function switchTab(name: string, { fromHash = false, focus = false } = {}): void {
   if (name === 'forward' || name === 'tg') {
     name = 'rules';
     if (fromHash) history.replaceState(null, '', '#rules');
@@ -535,6 +606,8 @@ function switchTab(name: string, { fromHash = false } = {}): void {
     const on = t.dataset.tab === name;
     t.classList.toggle('active', on);
     t.setAttribute('aria-selected', String(on));
+    t.tabIndex = on ? 0 : -1;
+    if (on && focus) t.focus();
   });
   document.querySelectorAll<HTMLElement>('.tab-panel').forEach((p) => {
     p.hidden = p.id !== `tab-${name}`;
@@ -566,16 +639,85 @@ function loadActiveTab() {
     sentView.load();
     return;
   }
-  if (loadedTabs.has(activeTab)) return;
+  if (loadedTabs.has(activeTab)) {
+    if (activeTab === 'rules') void rulesView.refreshActivity();
+    return;
+  }
   loadedTabs.add(activeTab);
   if (activeTab === 'rules') rulesView.load();
   else if (activeTab === 'agents') agentsView.load();
   else if (activeTab === 'destinations' || activeTab === 'settings') settingsView.load();
 }
 
+function openShortcutsModal() {
+  const overlay = openModal(`
+    <div class="modal-header">
+      <div>
+        <h3 class="modal-title">键盘快捷键</h3>
+        <p class="modal-subtitle">在非输入框状态下可直接使用以下快捷键提升操作效率</p>
+      </div>
+      <button type="button" class="icon-btn" data-act="close" title="关闭" aria-label="关闭">${ICONS.close}</button>
+    </div>
+    <div class="modal-body">
+      <div class="shortcuts-grid">
+        <span>写新邮件</span><span class="shortcuts-keys"><kbd>c</kbd></span>
+        <span>聚焦搜索框</span><span class="shortcuts-keys"><kbd>/</kbd></span>
+        <span>上 / 下一封邮件</span><span class="shortcuts-keys"><kbd>↑</kbd><kbd>↓</kbd> 或 <kbd>k</kbd><kbd>j</kbd></span>
+        <span>回复当前收件</span><span class="shortcuts-keys"><kbd>r</kbd></span>
+        <span>切换已读 / 未读</span><span class="shortcuts-keys"><kbd>u</kbd></span>
+        <span>删除当前邮件</span><span class="shortcuts-keys"><kbd>#</kbd> 或 <kbd>Delete</kbd></span>
+        <span>关闭阅读栏或弹窗</span><span class="shortcuts-keys"><kbd>Esc</kbd></span>
+        <span>打开快捷键帮助</span><span class="shortcuts-keys"><kbd>?</kbd></span>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-primary" data-act="close">知道了</button>
+    </div>
+  `, { small: true });
+  overlay.querySelectorAll('[data-act="close"]').forEach((btn) => {
+    btn.addEventListener('click', closeModal);
+  });
+  $<HTMLElement>('.modal-footer [data-act="close"]', overlay).focus();
+}
+
 function initTabs() {
+  const tablist = document.querySelector<HTMLElement>('.tabs[role="tablist"]');
   document.querySelectorAll<HTMLElement>('.tab').forEach((tab) => {
     tab.addEventListener('click', () => switchTab(tab.dataset.tab ?? ''));
+  });
+  tablist?.addEventListener('keydown', (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const current = TABS.indexOf(activeTab);
+    const forward = event.key === 'ArrowRight' || event.key === 'ArrowDown';
+    const next = event.key === 'Home' ? 0
+      : event.key === 'End' ? TABS.length - 1
+        : (current + (forward ? 1 : -1) + TABS.length) % TABS.length;
+    switchTab(TABS[next], { focus: true });
+  });
+  $('#shortcuts-btn')?.addEventListener('click', openShortcutsModal);
+  document.addEventListener('keydown', (event) => {
+    if ($('#app').classList.contains('hidden') || openOverlays.length > 0) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target as HTMLElement | null;
+    const tag = target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+
+    if (event.key === '?') {
+      event.preventDefault();
+      openShortcutsModal();
+    } else if (event.key === 'c') {
+      event.preventDefault();
+      emailsView.openComposeModal();
+    } else if (event.key === '/') {
+      event.preventDefault();
+      if (activeTab === 'logs') {
+        $<HTMLInputElement>('#log-search')?.focus();
+      } else {
+        if (activeTab !== 'emails') switchTab('emails');
+        $<HTMLInputElement>('#email-search')?.focus();
+      }
+    }
   });
   window.addEventListener('hashchange', () => {
     switchTab(location.hash.slice(1), { fromHash: true });
@@ -586,11 +728,14 @@ function initTabs() {
 
 // ── Rules view ──
 
-const PREFIX_RE = /^(?:\*|[a-zA-Z0-9._-]+)$/;
+const PREFIX_RE = /^(?:\*|[a-zA-Z0-9._+-]+)$/;
 
 function validateRulePrefix(prefix: string): string | null {
   if (!prefix) return '请填写收件前缀';
-  if (!PREFIX_RE.test(prefix)) return '前缀只能是 *，或包含字母、数字、点、下划线和连字符';
+  if (prefix !== '*' && (prefix.startsWith('+') || prefix.endsWith('+'))) {
+    return '前缀不能以加号开头或结尾';
+  }
+  if (!PREFIX_RE.test(prefix)) return '前缀只能是 *，或包含字母、数字、点、加号、下划线和连字符';
   return null;
 }
 
@@ -1001,8 +1146,8 @@ if (getToken()) {
 
 // Consumed by the view modules. Every reference to these lives inside a function
 // body, so the import cycle is resolved before any of them is evaluated.
-export { $, ApiError, CHANNELS, ICONS, activeTab, api, barkEndpointOptions, barkEndpoints, closeModal, confirmDialog };
-export { copyText };
+export { $, ApiError, CHANNELS, ICONS, activeTab, announce, api, barkEndpointOptions, barkEndpoints, closeModal, confirmDialog };
+export { copyText, formatBytes, getToken };
 export { debounce, emailDestinationOptions, emailDestinations, emptyStateHtml, errorDetails, errorMessage, errorStateHtml };
 export { escapeHtml, extractCode, formControl, fullTime, isUnauthorized, loadDestinationCatalogs, loadTelegramBotCatalog };
 export { loadedTabs };

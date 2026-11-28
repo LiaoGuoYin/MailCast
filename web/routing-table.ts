@@ -4,6 +4,7 @@
 // routing semantics can be tested on their own.
 import type {
   ChannelKey, ChannelRule, DownstreamStatus, PrefixActivity, RuleActivity, RuleDeliveryActivity,
+  WildcardMode,
 } from './api-types.js';
 
 const WILDCARD = '*';
@@ -65,7 +66,11 @@ function byChannelThenLabel(a: RouteOutlet, b: RouteOutlet): number {
     || String(a.label).localeCompare(String(b.label), 'zh-CN');
 }
 
-export function buildRoutingTable(rules: ChannelRule[], activity: Partial<RuleActivity> = {}): Route[] {
+export function buildRoutingTable(
+  rules: ChannelRule[],
+  activity: Partial<RuleActivity> = {},
+  wildcardMode: WildcardMode = 'always',
+): Route[] {
   const deliveries = new Map<string, RuleDeliveryActivity>((activity.deliveries || [])
     .map((delivery) => [`${delivery.channel}:${delivery.rule_id}`, delivery]));
   const received = new Map<string, PrefixActivity>((activity.prefixes || [])
@@ -88,13 +93,15 @@ export function buildRoutingTable(rules: ChannelRule[], activity: Partial<RuleAc
   const route = (prefix: string): Route => {
     const activityEntry = received.get(prefix);
     const wildcard = prefix === WILDCARD;
+    const own = (ownByPrefix.get(prefix) || []).slice().sort(byChannelThenLabel);
+    const hasActiveOwn = own.some((outlet) => outlet.enabled);
     return {
       prefix,
       wildcard,
       lastReceivedAt: activityEntry?.last_received_at || null,
       emailCount: activityEntry?.email_count || 0,
-      own: (ownByPrefix.get(prefix) || []).slice().sort(byChannelThenLabel),
-      inherited: wildcard ? [] : inherited,
+      own,
+      inherited: wildcard || (wildcardMode === 'fallback' && hasActiveOwn) ? [] : inherited,
     };
   };
 

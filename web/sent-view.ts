@@ -1,8 +1,9 @@
 import type { SentListItem, SentListResponse } from './api-types.js';
 import {
-  $, ICONS, api, emptyStateHtml, errorMessage, errorStateHtml, escapeHtml, fullTime,
-  isUnauthorized, relTime,
+  $, ICONS, api, confirmDialog, emptyStateHtml, errorMessage, errorStateHtml, escapeHtml, fullTime,
+  isUnauthorized, relTime, toast,
 } from './app.js';
+import { emailsView } from './emails-view.js';
 
 // ── Sent history view ──
 // Every outbound email (console compose, inbox replies, Agent MCP sends) lands in
@@ -161,6 +162,10 @@ const sentView = (() => {
             ${item.error ? `<div class="downstream-error">${escapeHtml(item.error)}</div>` : ''}
             <dl class="log-detail-grid">${metaHtml}</dl>
             <pre class="sent-body">${escapeHtml(item.text_body || '')}</pre>
+            <div class="sent-detail-bar">
+              <button type="button" class="btn btn-sm" data-recompose-sent="${item.id}" title="以此邮件为基础再次编辑发送">${ICONS.edit}<span>再次编辑</span></button>
+              <button type="button" class="btn btn-sm btn-danger" data-delete-sent="${item.id}" title="删除这条已发送记录">${ICONS.trash}<span>删除</span></button>
+            </div>
           </div>
         </details>`;
     }).join('');
@@ -169,6 +174,25 @@ const sentView = (() => {
     button.hidden = nextBeforeId === null;
     button.disabled = false;
     button.textContent = '加载更多';
+  }
+
+  async function removeItem(item: SentListItem) {
+    const ok = await confirmDialog({
+      title: '删除已发送记录',
+      message: `确定删除发往 ${item.to_addr} 的已发送记录？只删除控制台中的记录，不会撤回已发出的邮件。`,
+    });
+    if (!ok) return;
+    try {
+      await api(`/outbound/sent/${item.id}`, { method: 'DELETE' });
+      // Drop it locally instead of reloading, so the before_id cursor and the
+      // rows already paged in stay put.
+      items = items.filter((entry) => entry.id !== item.id);
+      if (items.length) render();
+      else void load();
+      toast('已发送记录已删除', 'success');
+    } catch (err) {
+      if (!isUnauthorized(err)) toast(`删除失败：${errorMessage(err)}`, 'error');
+    }
   }
 
   function init() {
@@ -182,6 +206,27 @@ const sentView = (() => {
       load();
     });
     moreBtn().addEventListener('click', () => loadMore());
+    list().addEventListener('click', (event) => {
+      const target = event.target as Element;
+      const deleteBtn = target.closest<HTMLElement>('[data-delete-sent]');
+      if (deleteBtn) {
+        const item = items.find((entry) => String(entry.id) === deleteBtn.dataset.deleteSent);
+        if (item) void removeItem(item);
+        return;
+      }
+      const btn = target.closest<HTMLElement>('[data-recompose-sent]');
+      if (!btn) return;
+      const item = items.find((entry) => String(entry.id) === btn.dataset.recomposeSent);
+      if (!item) return;
+      emailsView.openComposeModal({
+        initialPrefix: item.from_prefix,
+        initialTo: item.to_addr,
+        initialSubject: item.subject,
+        initialText: item.text_body || '',
+        // The new send lands at the top of this list, so pull it in quietly.
+        onSent: () => { void load({ quiet: true }); },
+      });
+    });
     state().addEventListener('click', (event) => {
       if ((event.target as Element).closest('[data-retry]')) load();
     });

@@ -240,12 +240,12 @@ export function fitPreviewFrame(frame: HTMLIFrameElement): boolean {
 export function observePreviewImages(frame: HTMLIFrameElement, onResize: () => void): void {
   const doc = frame.contentDocument;
   if (!doc) return;
-  for (const img of doc.images) {
+  doc.querySelectorAll('img').forEach((img) => {
     if (!img.complete) {
       img.addEventListener('load', onResize, { once: true });
       img.addEventListener('error', onResize, { once: true });
     }
-  }
+  });
 }
 
 export interface EmailPreview {

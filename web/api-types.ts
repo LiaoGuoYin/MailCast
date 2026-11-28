@@ -255,7 +255,6 @@ export interface AiConfig {
   provider: AiProvider;
   model: string;
   base_url: string;
-  api_key?: string;
   api_key_configured: boolean;
   api_key_hint: string;
 }

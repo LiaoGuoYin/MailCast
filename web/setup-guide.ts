@@ -32,6 +32,7 @@ export interface SetupGuideOptions {
 // Returns the steps to show.
 export function setupSteps(status: SetupStatus): SetupStep[] {
   const { receiving, rules, sending } = status;
+  const domainHint = receiving.domain || '你的域名';
   return [
     {
       id: 'receiving',
@@ -39,7 +40,7 @@ export function setupSteps(status: SetupStatus): SetupStep[] {
       title: '把邮件接入 MailCast',
       body: receiving.done
         ? `已收到发往 @${receiving.domain} 的邮件。`
-        : '在 Cloudflare 控制台打开域名的「电子邮件路由」，把 Catch-all 设为「发送到 Worker」并选择 MailCast，然后从任意邮箱给 test@你的域名 发一封邮件。',
+        : `在 Cloudflare 控制台打开域名的「电子邮件路由」，把 Catch-all 设为「发送到 Worker」并选择 MailCast，然后从任意邮箱给 test@${domainHint} 发一封邮件。`,
       action: receiving.done ? null : { label: '打开 Cloudflare', href: CLOUDFLARE_EMAIL_ROUTING_URL, external: true },
     },
     {
@@ -111,7 +112,7 @@ export function createSetupGuide({ api, root, storage = localStorage }: SetupGui
       // The card is a convenience; the inbox must work without it.
       return;
     }
-    if (my !== seq) return;
+    if (my !== seq || !status?.receiving || !status?.rules || !status?.sending) return;
     root.hidden = status.complete;
     if (!status.complete) root.innerHTML = renderSetupGuide(status);
   }

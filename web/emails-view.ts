@@ -2,10 +2,10 @@ import type {
   DownstreamListResponse, EmailDetail, EmailListResponse, EmailSummary, OutboundContext, SendEmailResponse,
   SentEmailRecord, UnreadCountResponse,
 } from './api-types.js';
-import { $, ICONS, api, barkEndpointOptions, barkEndpoints, closeModal, confirmDialog, copyText } from './app.js';
+import { $, ICONS, announce, api, barkEndpointOptions, barkEndpoints, closeModal, confirmDialog, copyText } from './app.js';
 import { debounce, emptyStateHtml, errorDetails, errorMessage, errorStateHtml, escapeHtml, extractCode } from './app.js';
-import { fullTime, isUnauthorized, loadDestinationCatalogs, loadTelegramBotCatalog, openModal, relTime } from './app.js';
-import { showState, showTable, switchTab, telegramBotOptions, telegramBots, toast } from './app.js';
+import { formatBytes, fullTime, getToken, isUnauthorized, loadDestinationCatalogs, loadTelegramBotCatalog } from './app.js';
+import { openModal, relTime, showState, showTable, switchTab, telegramBotOptions, telegramBots, toast } from './app.js';
 import { buildEmailPreviewDocument, fitPreviewFrame, observePreviewImages } from './email-preview.js';
 import { BLOCK_REMOTE_CONTENT_KEY } from './storage.js';
 
@@ -83,6 +83,21 @@ function writeBlockRemotePref(blocked: boolean) {
   }
 }
 
+function parseInboxSearch(raw: string): { prefix: string; q: string } {
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  let prefix = '';
+  const rest: string[] = [];
+  for (const token of tokens) {
+    const match = token.match(/^prefix:([a-zA-Z0-9._+-]+|\*)$/i);
+    if (match && !prefix) {
+      prefix = match[1].toLowerCase();
+    } else {
+      rest.push(token);
+    }
+  }
+  return { prefix, q: rest.join(' ') };
+}
+
 // Keep in sync with the initial markup in index.html.
 const EMPTY_READER_HTML = `
   <div class="reader-empty">
@@ -90,7 +105,7 @@ const EMPTY_READER_HTML = `
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m2 7 8.97 5.7a2 2 0 0 0 2.06 0L22 7"/></svg>
     </span>
     <p>选择一封邮件查看正文</p>
-    <span>支持方向键 <kbd>↑</kbd> <kbd>↓</kbd> 快速切换</span>
+    <span>支持 <kbd>↑</kbd> <kbd>↓</kbd> 或 <kbd>j</kbd> <kbd>k</kbd> 切换，按 <kbd>?</kbd> 查看快捷键</span>
   </div>`;
 
 // What a compose modal starts from: blank, prefilled from the inbox, or a
@@ -113,11 +128,16 @@ interface ComposeContext extends Omit<OutboundContext, 'provider'> {
 
 const emailsView = (() => {
   let page = 1;
-  let prefix = '';
+  let searchQuery = '';
   let unreadOnly = false;
+  let batchMode = false;
+  const selectedBatchIds = new Set<string>();
+  let lastUnreadCount = 0;
+  let lastPolledAt = 0;
   let seq = 0;
   let detailSeq = 0;
   let selectedId: string | null = null;
+  let openEmailDetail: EmailDetail | null = null;
   let currentList: EmailSummary[] = [];
   let cleanupReader: (() => void) | null = null;
   const byId = new Map<string, EmailSummary>();
@@ -138,6 +158,7 @@ const emailsView = (() => {
   let listScrollY = 0;
 
   function disposeReader() {
+    openEmailDetail = null;
     if (cleanupReader) {
       cleanupReader();
       cleanupReader = null;
@@ -194,12 +215,38 @@ const emailsView = (() => {
 
   function renderUnreadCount(count: number) {
     const total = Math.max(0, Number(count) || 0);
+    lastUnreadCount = total;
     const badge = $('#inbox-unread-count');
     const tab = $('[data-tab="emails"]');
     badge.textContent = total > 99 ? '99+' : String(total);
     badge.title = total > 0 ? `${total} 封未读邮件` : '';
     badge.hidden = total === 0;
     tab.setAttribute('aria-label', total > 0 ? `收件箱，${total} 封未读` : '收件箱');
+    const markAllBtn = document.querySelector<HTMLButtonElement>('#emails-mark-all-read');
+    if (markAllBtn) markAllBtn.hidden = total === 0;
+  }
+
+  function syncBatchBar() {
+    const bar = document.querySelector<HTMLElement>('#emails-batch-bar');
+    const toggle = document.querySelector<HTMLButtonElement>('#emails-batch-toggle');
+    const selectAll = document.querySelector<HTMLInputElement>('#emails-select-all');
+    const countEl = document.querySelector<HTMLElement>('#emails-selected-count');
+    const deleteBtn = document.querySelector<HTMLButtonElement>('#emails-batch-delete');
+    const active = batchMode;
+    if (toggle) toggle.setAttribute('aria-pressed', String(active));
+    if (!bar) return;
+    bar.hidden = !active;
+    if (!active) return;
+
+    const count = selectedBatchIds.size;
+    if (countEl) countEl.textContent = `已选 ${count} 封`;
+    if (deleteBtn) deleteBtn.disabled = count === 0;
+    if (selectAll) {
+      const pageIds = currentList.map((e) => String(e.id));
+      const checkedOnPage = pageIds.filter((id) => selectedBatchIds.has(id)).length;
+      selectAll.checked = pageIds.length > 0 && checkedOnPage === pageIds.length;
+      selectAll.indeterminate = checkedOnPage > 0 && checkedOnPage < pageIds.length;
+    }
   }
 
   async function loadUnreadCount() {
@@ -213,22 +260,29 @@ const emailsView = (() => {
     }
   }
 
-  async function load() {
+  async function load({ quiet = false }: { quiet?: boolean } = {}) {
     const my = ++seq;
-    $('#emails-pagination').hidden = true;
+    lastPolledAt = Date.now();
     showTable(stateEl(), listEl());
-    renderInboxSkeleton();
+    if (!quiet && !currentList.length) {
+      $('#emails-pagination').hidden = true;
+      renderInboxSkeleton();
+    }
 
     let res: EmailListResponse;
     try {
+      const parsed = parseInboxSearch(searchQuery);
       let url = `/emails?page=${page}&limit=${LIMIT}`;
-      if (prefix) url += `&prefix=${encodeURIComponent(prefix)}`;
+      if (parsed.prefix) url += `&prefix=${encodeURIComponent(parsed.prefix)}`;
+      if (parsed.q) url += `&q=${encodeURIComponent(parsed.q)}`;
       if (unreadOnly) url += '&unread=1';
       res = await api<EmailListResponse>(url);
     } catch (err) {
       if (my !== seq || isUnauthorized(err)) return;
-      listEl().innerHTML = '';
-      showState(stateEl(), listEl(), errorStateHtml(errorMessage(err)));
+      if (!quiet || !currentList.length) {
+        listEl().innerHTML = '';
+        showState(stateEl(), listEl(), errorStateHtml(errorMessage(err)));
+      }
       return;
     }
     if (my !== seq) return;
@@ -244,12 +298,13 @@ const emailsView = (() => {
     if (!currentList.length) {
       listEl().innerHTML = '';
       $('#emails-pagination').hidden = true;
+      syncBatchBar();
       const emptyTitle = unreadOnly
-        ? (prefix ? `前缀 “${prefix}” 下没有未读邮件` : '所有邮件均已读')
-        : (prefix ? `没有前缀为 “${prefix}” 的邮件` : '暂无邮件');
+        ? (searchQuery ? `没有匹配 “${searchQuery}” 的未读邮件` : '所有邮件均已读')
+        : (searchQuery ? `没有匹配 “${searchQuery}” 的邮件` : '暂无邮件');
       const emptySub = unreadOnly
         ? '切换到「全部」可查看历史邮件'
-        : (prefix ? '试试其他前缀，或清空筛选条件' : '收到的邮件会自动出现在这里');
+        : (searchQuery ? '支持搜索主题、发件人、正文或使用 prefix:前缀 精确筛选' : '收到的邮件会自动出现在这里');
       showState(stateEl(), listEl(), emptyStateHtml(ICONS.inbox, emptyTitle, emptySub));
       clearSelection();
       return;
@@ -262,12 +317,20 @@ const emailsView = (() => {
       const code = extractCode(e);
       const snippet = (e.snippet || '').trim();
       const isSelected = selectedId !== null && String(e.id) === String(selectedId);
+      const isBatchChecked = batchMode && selectedBatchIds.has(String(e.id));
       const sender = senderIdentity(e.from_addr);
       const codeChip = code
         ? `<button type="button" class="code-chip" data-copy-code="${escapeHtml(code)}" title="点击复制验证码">${ICONS.key}${escapeHtml(code)}</button>`
         : '';
+      const attachmentBadge = (e.attachment_count ?? 0) > 0
+        ? `<span class="mail-attachment-badge" title="含 ${e.attachment_count} 个附件">${ICONS.paperclip}${e.attachment_count}</span>`
+        : '';
+      const checkboxHtml = batchMode
+        ? `<input type="checkbox" class="mail-row-check" data-batch-check="${e.id}" ${isBatchChecked ? 'checked' : ''} aria-label="选择邮件：${escapeHtml(e.subject || '无主题')}">`
+        : '';
       return `
-        <article class="mail-row${e.is_read ? '' : ' is-unread'}${isSelected ? ' is-selected' : ''}" data-id="${e.id}" role="listitem" tabindex="0" ${isSelected ? 'aria-current="true"' : ''} aria-label="${e.is_read ? '' : '未读邮件：'}${escapeHtml(e.subject || '无主题')}">
+        <article class="mail-row${e.is_read ? '' : ' is-unread'}${isSelected ? ' is-selected' : ''}${batchMode ? ' is-batch-mode' : ''}" data-id="${e.id}" role="listitem" tabindex="0" ${isSelected ? 'aria-current="true"' : ''} aria-label="${e.is_read ? '' : '未读邮件：'}${escapeHtml(e.subject || '无主题')}">
+          ${checkboxHtml}
           <span class="mail-avatar tone-${sender.tone}" aria-hidden="true">${escapeHtml(sender.initial)}</span>
           <div class="mail-row-body">
             <div class="mail-row-top">
@@ -278,6 +341,7 @@ const emailsView = (() => {
             </div>
             <div class="mail-row-subject">
               <span class="subject-text">${escapeHtml(e.subject || '（无主题）')}</span>
+              ${attachmentBadge}
               ${codeChip}
             </div>
             <div class="mail-row-bottom">
@@ -296,14 +360,18 @@ const emailsView = (() => {
     $('#page-info').textContent = `${cur} / ${totalPages}`;
     $<HTMLButtonElement>('#page-prev').disabled = cur <= 1;
     $<HTMLButtonElement>('#page-next').disabled = cur >= totalPages;
+    syncBatchBar();
 
     if (selectedId !== null && !byId.has(String(selectedId))) {
-      clearSelection();
+      const keepDesktopSelection = !phoneLayout.matches && openEmailDetail && String(openEmailDetail.id) === selectedId;
+      if (!keepDesktopSelection) clearSelection();
+      else syncSelectedRowHighlight();
     }
   }
 
   function renderDetail(email: EmailDetail) {
     disposeReader();
+    openEmailDetail = email;
     const container = readerEl();
     const deliveryPane = deliveryEl();
     if (!container || !deliveryPane) return;
@@ -334,6 +402,41 @@ const emailsView = (() => {
         ${ICONS.shield}
       </button>` : '';
 
+    const aiSummary = String(email.ai_summary || '').trim();
+    const aiSummaryHtml = aiSummary ? `
+      <section class="reader-ai-summary" aria-label="AI 摘要">
+        <span class="ai-summary-badge">${ICONS.sparkles}<span>AI 摘要</span></span>
+        <p>${escapeHtml(aiSummary)}</p>
+      </section>` : '';
+
+    const attachments = Array.isArray(email.attachments) ? email.attachments : [];
+    const attachmentTotal = Math.max(Number(email.attachment_count) || 0, attachments.length);
+    const attachmentsHtml = attachmentTotal > 0 ? `
+      <section class="reader-attachments" aria-label="原邮件附件">
+        <div class="reader-attachments-head">
+          <strong>${ICONS.paperclip}<span>原邮件包含 ${attachmentTotal} 个附件</span></strong>
+          <span>控制台仅索引附件元信息；自动转发至邮箱时 8 MB 内附件已随信透传</span>
+        </div>
+        ${attachments.length ? `
+        <div class="reader-attachment-chips">
+          ${attachments.map((att) => `
+            <span class="attachment-chip" title="${escapeHtml(att.mime_type)} · ${escapeHtml(formatBytes(att.size))}">
+              <span class="attachment-chip-name">${escapeHtml(att.filename)}</span>
+              <span class="attachment-chip-meta">${escapeHtml(formatBytes(att.size))}${att.disposition === 'inline' ? ' · 内嵌' : ''}</span>
+            </span>`).join('')}
+        </div>` : ''}
+      </section>` : '';
+
+    const privacyBannerHtml = (hasHtml && preview?.hasExternalContent) ? `
+      <div class="reader-privacy-banner" data-privacy-banner ${blockRemote ? '' : 'hidden'}>
+        <span class="reader-privacy-banner-text">${ICONS.shield}<span>已按隐私设置屏蔽外部图片与样式</span></span>
+        <div class="reader-privacy-banner-actions">
+          <button type="button" class="btn btn-sm" data-act="allow-remote-once">本次加载</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-act="always-allow-remote">始终允许</button>
+        </div>
+      </div>` : '';
+
+    const readBtnLabel = email.is_read ? '标为未读' : '标为已读';
     container.innerHTML = `
       <div class="reader-bar">
         <div class="reader-bar-top">
@@ -341,11 +444,13 @@ const emailsView = (() => {
             ${ICONS.chevronLeft}<span>收件箱</span>
           </button>
           <div class="reader-bar-actions">
-            <button type="button" class="btn btn-sm reader-reply-btn" data-act="reply" title="回复邮件">
+            <button type="button" class="btn btn-sm reader-reply-btn" data-act="reply" title="回复邮件（r）">
               ${ICONS.reply}<span>回复</span>
             </button>
+            <button type="button" class="icon-btn" data-act="toggle-read" title="${readBtnLabel}（u）" aria-label="${readBtnLabel}">${email.is_read ? ICONS.mail : ICONS.mailOpen}</button>
+            <button type="button" class="icon-btn" data-act="download-eml" title="${hasRaw ? '导出 .eml 原始邮件' : '此历史邮件未保存原始源码'}" aria-label="导出 .eml 原始邮件" ${hasRaw ? '' : 'disabled'}>${ICONS.download}</button>
             <button type="button" class="icon-btn" data-act="copy-body" title="复制正文" aria-label="复制正文">${ICONS.copy}</button>
-            <button type="button" class="icon-btn danger" data-act="delete" title="删除邮件" aria-label="删除邮件">${ICONS.trash}</button>
+            <button type="button" class="icon-btn danger" data-act="delete" title="删除邮件（#）" aria-label="删除邮件">${ICONS.trash}</button>
             <button type="button" class="btn btn-sm reader-drawer-toggle${deliveryOpen ? ' active' : ''}" data-act="toggle-drawer" aria-expanded="${deliveryOpen}">
               <span class="drawer-status-dot" data-drawer-dot hidden></span>
               <span>投递</span>
@@ -382,12 +487,16 @@ const emailsView = (() => {
           </div>
         </header>
 
+        ${aiSummaryHtml}
+        ${attachmentsHtml}
+
         ${email.body_truncated ? `
         <div class="body-warning reader-inline-warning" role="status">
           ${ICONS.alert}<span>正文超过存储上限，以下内容已截断。</span>
         </div>` : ''}
 
         <div class="reader-surface">
+          ${privacyBannerHtml}
           ${hasHtml ? `
           <div class="reader-html-wrap" data-format-panel="html">
             <iframe
@@ -547,6 +656,68 @@ const emailsView = (() => {
 
     $('[data-act="back-list"]', container).addEventListener('click', backToList);
 
+    const toggleReadBtn = $<HTMLButtonElement>('[data-act="toggle-read"]', container);
+    function syncReadButtonState(isRead: boolean) {
+      email.is_read = isRead;
+      const summary = byId.get(String(email.id));
+      if (summary) summary.is_read = isRead;
+      const label = isRead ? '标为未读' : '标为已读';
+      toggleReadBtn.innerHTML = isRead ? ICONS.mail : ICONS.mailOpen;
+      toggleReadBtn.title = `${label}（u）`;
+      toggleReadBtn.setAttribute('aria-label', label);
+      const row = listEl()?.querySelector(`.mail-row[data-id="${email.id}"]`);
+      if (row) {
+        row.classList.toggle('is-unread', !isRead);
+        row.setAttribute('aria-label', `${isRead ? '' : '未读邮件：'}${email.subject || '无主题'}`);
+        const srState = row.querySelector('.sr-only');
+        if (srState) srState.textContent = isRead ? '已读' : '未读';
+      }
+    }
+    toggleReadBtn.addEventListener('click', async () => {
+      if (toggleReadBtn.disabled) return;
+      const nextRead = !email.is_read;
+      toggleReadBtn.disabled = true;
+      try {
+        const res = await api<UnreadCountResponse>(`/emails/${email.id}/read`, {
+          method: 'PATCH',
+          body: JSON.stringify({ is_read: nextRead }),
+        });
+        syncReadButtonState(nextRead);
+        renderUnreadCount(res.unread_count);
+        toast(nextRead ? '已标为已读' : '已标为未读', 'info');
+      } catch (error) {
+        if (!isUnauthorized(error)) toast(`操作失败：${errorMessage(error)}`, 'error');
+      } finally {
+        toggleReadBtn.disabled = false;
+      }
+    });
+
+    const downloadEmlBtn = $<HTMLButtonElement>('[data-act="download-eml"]', container);
+    downloadEmlBtn.addEventListener('click', async () => {
+      if (!hasRaw || downloadEmlBtn.disabled) return;
+      downloadEmlBtn.disabled = true;
+      try {
+        const res = await fetch(`/api/emails/${email.id}/raw`, {
+          headers: { 'Authorization': `Bearer ${getToken()}` },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = objectUrl;
+        a.download = `mailcast-${email.id}.eml`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        toast('已导出 .eml 原始邮件', 'success');
+      } catch (error) {
+        toast(`导出失败：${errorMessage(error)}`, 'error');
+      } finally {
+        downloadEmlBtn.disabled = false;
+      }
+    });
+
     const copyBtn = $<HTMLButtonElement>('[data-act="copy-body"]', container);
     copyBtn.addEventListener('click', () => {
       if (activeFormat === 'raw') {
@@ -601,21 +772,33 @@ const emailsView = (() => {
     }
 
     const remoteToggle = container.querySelector<HTMLElement>('[data-act="toggle-remote"]');
-    if (remoteToggle && previewFrame) {
-      remoteToggle.addEventListener('click', () => {
-        blockRemote = !blockRemote;
-        writeBlockRemotePref(blockRemote);
-        preview = buildEmailPreviewDocument(email.html_body, { allowRemote: !blockRemote });
-        previewFrame.srcdoc = preview.srcdoc;
+    const privacyBanner = container.querySelector<HTMLElement>('[data-privacy-banner]');
+    function applyRemoteState(nextBlocked: boolean, { persist = true, silent = false } = {}) {
+      if (!previewFrame) return;
+      blockRemote = nextBlocked;
+      if (persist) writeBlockRemotePref(blockRemote);
+      preview = buildEmailPreviewDocument(email.html_body, { allowRemote: !blockRemote });
+      previewFrame.srcdoc = preview.srcdoc;
+      if (remoteToggle) {
         remoteToggle.classList.toggle('is-blocked', blockRemote);
         remoteToggle.title = blockRemote
           ? '当前已屏蔽外部图片与样式，点击加载'
           : (preview.strippedTrackers
             ? `已加载外部内容，并自动拦截 ${preview.strippedTrackers} 个追踪像素；点击可切换屏蔽外链`
             : '已加载外部图片与样式，点击可切换屏蔽外链');
-        toast(blockRemote ? '已屏蔽外部图片与样式' : '已加载外部图片与样式', 'info');
-      });
+      }
+      if (privacyBanner) privacyBanner.hidden = !blockRemote || activeFormat !== 'html';
+      if (!silent) toast(blockRemote ? '已屏蔽外部图片与样式' : '已加载外部图片与样式', 'info');
     }
+    if (remoteToggle && previewFrame) {
+      remoteToggle.addEventListener('click', () => applyRemoteState(!blockRemote));
+    }
+    container.querySelector('[data-act="allow-remote-once"]')?.addEventListener('click', () => {
+      applyRemoteState(false, { persist: false });
+    });
+    container.querySelector('[data-act="always-allow-remote"]')?.addEventListener('click', () => {
+      applyRemoteState(false, { persist: true });
+    });
 
     container.querySelectorAll<HTMLElement>('[data-format]').forEach((button) => {
       button.addEventListener('click', () => {
@@ -634,6 +817,7 @@ const emailsView = (() => {
         copyBtn.setAttribute('aria-label', copyLabel);
         copyBtn.disabled = format === 'raw' && !hasRaw;
         if (remoteToggle) remoteToggle.hidden = format !== 'html';
+        if (privacyBanner) privacyBanner.hidden = !blockRemote || format !== 'html';
         if (format === 'html') layoutPreview();
       });
     });
@@ -756,6 +940,23 @@ const emailsView = (() => {
       }).join('');
     }
 
+    let downstreamTimer: number | null = null;
+
+    function stopDownstreamPolling() {
+      if (downstreamTimer !== null) {
+        clearInterval(downstreamTimer);
+        downstreamTimer = null;
+      }
+    }
+
+    function ensureDownstreamPolling() {
+      if (!active || downstreamTimer !== null) return;
+      downstreamTimer = setInterval(() => {
+        if (!active || document.hidden || $('#tab-emails')?.hidden) return;
+        void loadDownstreams({ quiet: true });
+      }, 5000);
+    }
+
     async function loadDownstreams({ quiet = false }: { quiet?: boolean } = {}) {
       if (!active || downstreamLoading) return;
       downstreamLoading = true;
@@ -770,6 +971,9 @@ const emailsView = (() => {
         if (nextFingerprint !== downstreamFingerprint) renderDownstreams(result);
         // 24-hour clock in every locale, matching the fixed-format times elsewhere in the console.
         downstreamUpdated.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+        const hasPending = !result.tracked || result.data.some((item) => item.status === 'pending' && !item.is_stale);
+        if (hasPending) ensureDownstreamPolling();
+        else stopDownstreamPolling();
       } catch (error) {
         if (!active || my !== downstreamSeq || isUnauthorized(error)) return;
         if (!quiet || !downstreamState.data.length) {
@@ -815,15 +1019,12 @@ const emailsView = (() => {
           toast(`再次触发失败：${description}`, 'error');
         }
       } finally {
+        ensureDownstreamPolling();
         await loadDownstreams({ quiet: true });
       }
     });
 
     void loadDownstreams();
-    const downstreamTimer = setInterval(() => {
-      if (!active || $('#tab-emails')?.hidden) return;
-      void loadDownstreams({ quiet: true });
-    }, 5000);
 
     const forwardForm = $<HTMLFormElement>('[data-forward-form]', deliveryPane);
     const forwardTrigger = $('[data-act="forward"]', deliveryPane);
@@ -940,6 +1141,7 @@ const emailsView = (() => {
         sendButton.disabled = false;
         spinner.classList.add('hidden');
         label.textContent = '发送';
+        ensureDownstreamPolling();
         void loadDownstreams({ quiet: true });
       }
     });
@@ -1006,6 +1208,7 @@ const emailsView = (() => {
         sendButton.disabled = false;
         spinner.classList.add('hidden');
         label.textContent = '推送';
+        ensureDownstreamPolling();
         void loadDownstreams({ quiet: true });
       }
     });
@@ -1064,13 +1267,14 @@ const emailsView = (() => {
         button.disabled = false;
         spinner.classList.add('hidden');
         label.textContent = '推送';
+        ensureDownstreamPolling();
         void loadDownstreams({ quiet: true });
       }
     });
 
     cleanupReader = () => {
       active = false;
-      clearInterval(downstreamTimer);
+      stopDownstreamPolling();
       window.removeEventListener('resize', layoutPreview);
     };
   }
@@ -1105,10 +1309,14 @@ const emailsView = (() => {
       try {
         const email = await api<EmailDetail>(`/emails/${summary.id}`);
         if (my !== detailSeq) return;
+        if (!summary.is_read) email.is_read = true;
         renderDetail(email);
         if (!summary.is_read) {
           try {
-            const result = await api<UnreadCountResponse>(`/emails/${summary.id}/read`, { method: 'PATCH' });
+            const result = await api<UnreadCountResponse>(`/emails/${summary.id}/read`, {
+              method: 'PATCH',
+              body: JSON.stringify({ is_read: true }),
+            });
             summary.is_read = true;
             const row = listEl().querySelector(`.mail-row[data-id="${summary.id}"]`);
             if (row) {
@@ -1152,9 +1360,10 @@ const emailsView = (() => {
     if (!ok) return;
     try {
       await api(`/emails/${email.id}`, { method: 'DELETE' });
+      selectedBatchIds.delete(String(email.id));
       toast('邮件已删除', 'success');
       if (String(email.id) === selectedId) backToList();
-      load();
+      void load();
     } catch (err) {
       if (!isUnauthorized(err)) toast(`删除失败：${errorMessage(err)}`, 'error');
     }
@@ -1533,15 +1742,16 @@ const emailsView = (() => {
 
   function init() {
     $('#emails-compose')?.addEventListener('click', () => {
-      openComposeModal({ initialPrefix: prefix });
+      const parsed = parseInboxSearch(searchQuery);
+      openComposeModal({ initialPrefix: parsed.prefix });
     });
 
     const doSearch = (value: string) => {
       const next = value.trim();
-      if (next === prefix) return;
-      prefix = next;
+      if (next === searchQuery) return;
+      searchQuery = next;
       page = 1;
-      load();
+      void load();
     };
     const searchInput = $<HTMLInputElement>('#email-search');
     searchInput.addEventListener('input', debounce(() => doSearch(searchInput.value), 300));
@@ -1558,31 +1768,143 @@ const emailsView = (() => {
         document.querySelectorAll<HTMLElement>('[data-inbox-filter]').forEach((tab) => {
           tab.setAttribute('aria-pressed', String((tab.dataset.inboxFilter === 'unread') === unreadOnly));
         });
-        load();
+        void load();
       });
+    });
+
+    $('#emails-mark-all-read')?.addEventListener('click', async () => {
+      const btn = $<HTMLButtonElement>('#emails-mark-all-read');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const parsed = parseInboxSearch(searchQuery);
+        const res = await api<{ updated: number; unread_count: number }>('/emails/mark-all-read', {
+          method: 'POST',
+          body: JSON.stringify(parsed.prefix ? { prefix: parsed.prefix } : {}),
+        });
+        renderUnreadCount(res.unread_count);
+        for (const item of currentList) item.is_read = true;
+        if (openEmailDetail) openEmailDetail.is_read = true;
+        if (unreadOnly) {
+          page = 1;
+          await load({ quiet: true });
+        } else {
+          listEl().querySelectorAll('.mail-row.is-unread').forEach((row) => {
+            row.classList.remove('is-unread');
+            const sr = row.querySelector('.sr-only');
+            if (sr) sr.textContent = '已读';
+          });
+        }
+        toast(res.updated > 0 ? `已将 ${res.updated} 封邮件标为已读` : '所有邮件均已读', 'success');
+      } catch (error) {
+        if (!isUnauthorized(error)) toast(`操作失败：${errorMessage(error)}`, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('#emails-batch-toggle')?.addEventListener('click', () => {
+      batchMode = !batchMode;
+      if (!batchMode) selectedBatchIds.clear();
+      syncBatchBar();
+      if (currentList.length) {
+        // Re-render current list rows with/without checkboxes without refetching
+        render({
+          data: currentList,
+          total: Number($('#email-count').textContent?.replace(/\D+/g, '')) || currentList.length,
+          unread_count: lastUnreadCount,
+          page,
+          limit: LIMIT,
+        });
+      }
+    });
+
+    $('#emails-select-all')?.addEventListener('change', (event) => {
+      const checked = (event.target as HTMLInputElement).checked;
+      for (const item of currentList) {
+        if (checked) selectedBatchIds.add(String(item.id));
+        else selectedBatchIds.delete(String(item.id));
+      }
+      listEl().querySelectorAll<HTMLInputElement>('[data-batch-check]').forEach((cb) => {
+        cb.checked = checked;
+      });
+      syncBatchBar();
+    });
+
+    $('#emails-batch-cancel')?.addEventListener('click', () => {
+      batchMode = false;
+      selectedBatchIds.clear();
+      syncBatchBar();
+      if (currentList.length) {
+        render({
+          data: currentList,
+          total: Number($('#email-count').textContent?.replace(/\D+/g, '')) || currentList.length,
+          unread_count: lastUnreadCount,
+          page,
+          limit: LIMIT,
+        });
+      }
+    });
+
+    $('#emails-batch-delete')?.addEventListener('click', async () => {
+      const ids = [...selectedBatchIds].map(Number).filter((n) => Number.isInteger(n) && n > 0);
+      if (!ids.length) return;
+      const confirmed = await confirmDialog({
+        title: '批量删除邮件',
+        message: `确定永久删除已选中的 ${ids.length} 封邮件吗？此操作不可撤销。`,
+        confirmText: `删除 ${ids.length} 封`,
+      });
+      if (!confirmed) return;
+      const btn = $<HTMLButtonElement>('#emails-batch-delete');
+      btn.disabled = true;
+      try {
+        const res = await api<{ deleted: number; unread_count: number }>('/emails/batch-delete', {
+          method: 'POST',
+          body: JSON.stringify({ ids }),
+        });
+        if (selectedId !== null && selectedBatchIds.has(selectedId)) backToList();
+        selectedBatchIds.clear();
+        batchMode = false;
+        renderUnreadCount(res.unread_count);
+        syncBatchBar();
+        toast(`已删除 ${res.deleted} 封邮件`, 'success');
+        await load();
+      } catch (error) {
+        if (!isUnauthorized(error)) toast(`批量删除失败：${errorMessage(error)}`, 'error');
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     $('#emails-refresh').addEventListener('click', async () => {
       const btn = $('#emails-refresh');
       btn.classList.add('spinning');
-      await load();
+      await load({ quiet: true });
       btn.classList.remove('spinning');
     });
 
     $<HTMLButtonElement>('#page-prev').addEventListener('click', () => {
-      if (page > 1) { page--; load(); }
+      if (page > 1) { page--; void load({ quiet: true }); }
     });
     $<HTMLButtonElement>('#page-next').addEventListener('click', () => {
       page++;
-      load();
+      void load({ quiet: true });
     });
 
     stateEl().addEventListener('click', (e) => {
-      if ((e.target as Element).closest('[data-retry]')) load();
+      if ((e.target as Element).closest('[data-retry]')) void load();
     });
 
     listEl().addEventListener('click', (e) => {
       const target = e.target as Element;
+      const batchCheck = target.closest<HTMLInputElement>('[data-batch-check]');
+      if (batchCheck) {
+        const id = batchCheck.dataset.batchCheck ?? '';
+        if (batchCheck.checked) selectedBatchIds.add(id);
+        else selectedBatchIds.delete(id);
+        syncBatchBar();
+        return;
+      }
       const codeBtn = target.closest<HTMLElement>('[data-copy-code]');
       if (codeBtn) {
         copyText(codeBtn.dataset.copyCode ?? '', '验证码');
@@ -1591,12 +1913,21 @@ const emailsView = (() => {
       const delBtn = target.closest<HTMLElement>('[data-del]');
       if (delBtn) {
         const email = byId.get(delBtn.dataset.del ?? '');
-        if (email) remove(email);
+        if (email) void remove(email);
         return;
       }
       const row = target.closest<HTMLElement>('.mail-row[data-id]');
       if (row) {
-        const email = byId.get(row.dataset.id ?? '');
+        const id = row.dataset.id ?? '';
+        if (batchMode) {
+          if (selectedBatchIds.has(id)) selectedBatchIds.delete(id);
+          else selectedBatchIds.add(id);
+          const cb = row.querySelector<HTMLInputElement>('[data-batch-check]');
+          if (cb) cb.checked = selectedBatchIds.has(id);
+          syncBatchBar();
+          return;
+        }
+        const email = byId.get(id);
         if (email) openDetail(email);
       }
     });
@@ -1605,38 +1936,78 @@ const emailsView = (() => {
       if (e.key !== 'Enter') return;
       const row = (e.target as Element).closest<HTMLElement>('.mail-row[data-id]');
       if (row && e.target === row) {
-        const email = byId.get(row.dataset.id ?? '');
+        const id = row.dataset.id ?? '';
+        const email = byId.get(id);
         if (email) openDetail(email);
       }
     });
 
-    // Keyboard ↑ / ↓ quick navigation inside the inbox tab
+    // Keyboard ↑/↓/j/k navigation and single-key actions inside the inbox tab
     document.addEventListener('keydown', (e) => {
-      if ($('#tab-emails')?.hidden || !currentList.length) return;
+      if ($('#tab-emails')?.hidden) return;
       if ($('#modal-root')?.children.length > 0) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const focused = e.target as HTMLElement | null;
       const tag = focused?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || focused?.isContentEditable) return;
 
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const activeRows = currentList;
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'j' || e.key === 'k') && activeRows.length) {
         e.preventDefault();
-        const idx = currentList.findIndex((item) => String(item.id) === selectedId);
-        const nextIdx = e.key === 'ArrowDown'
-          ? (idx < 0 ? 0 : Math.min(currentList.length - 1, idx + 1))
+        const moveDown = e.key === 'ArrowDown' || e.key === 'j';
+        const idx = activeRows.findIndex((item) => String(item.id) === selectedId);
+        const nextIdx = moveDown
+          ? (idx < 0 ? 0 : Math.min(activeRows.length - 1, idx + 1))
           : (idx <= 0 ? 0 : idx - 1);
-        const target = currentList[nextIdx];
+        const target = activeRows[nextIdx];
         if (target && String(target.id) !== selectedId) {
           openDetail(target);
           listEl().querySelector(`.mail-row[data-id="${target.id}"]`)?.scrollIntoView({ block: 'nearest' });
         }
-      } else if (e.key === 'Escape' && selectedId !== null) {
-        // Escape peels one layer at a time: an open overlay sheet first, then the reader.
-        const sheetClose = deliveryEl()?.querySelector<HTMLElement>('[data-act="close-drawer"]');
-        if (sheetClose && !deliveryEl().hidden && !dockedDelivery.matches) {
-          sheetClose.click();
-          return;
+      } else if (openEmailDetail && String(openEmailDetail.id) === selectedId) {
+        if (e.key === 'r') {
+          e.preventDefault();
+          readerEl()?.querySelector<HTMLElement>('.reader-bar-top [data-act="reply"]')?.click();
+        } else if (e.key === 'u') {
+          e.preventDefault();
+          readerEl()?.querySelector<HTMLElement>('[data-act="toggle-read"]')?.click();
+        } else if (e.key === '#' || e.key === 'Delete') {
+          e.preventDefault();
+          void remove(openEmailDetail);
+        } else if (e.key === 'Escape') {
+          const sheetClose = deliveryEl()?.querySelector<HTMLElement>('[data-act="close-drawer"]');
+          if (sheetClose && !deliveryEl().hidden && !dockedDelivery.matches) {
+            sheetClose.click();
+            return;
+          }
+          backToList();
         }
+      } else if (e.key === 'Escape' && selectedId !== null) {
         backToList();
+      }
+    });
+
+    // Foreground quiet auto-refresh so newly received emails and OTPs appear without manual reload
+    const quietRefresh = () => {
+      if (document.hidden || $('#app')?.classList.contains('hidden') || !getToken()) return;
+      if ($('#tab-emails')?.hidden) {
+        void loadUnreadCount();
+        return;
+      }
+      if (page === 1 && !batchMode) {
+        const prevTopId = currentList[0]?.id ?? null;
+        void load({ quiet: true }).then(() => {
+          const nextTopId = currentList[0]?.id ?? null;
+          if (prevTopId !== null && nextTopId !== null && nextTopId > prevTopId) {
+            announce('收到新邮件');
+          }
+        });
+      }
+    };
+    setInterval(quietRefresh, 30_000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && Date.now() - lastPolledAt >= 15_000) {
+        quietRefresh();
       }
     });
   }

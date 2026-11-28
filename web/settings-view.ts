@@ -3,8 +3,8 @@ import type {
   SettingsResponse,
   TelegramBot,
 } from './api-types.js';
-import { $, ICONS, api, barkEndpoints, closeModal, confirmDialog, emailDestinations, errorDetails } from './app.js';
-import { errorMessage, escapeHtml, formControl, isUnauthorized, loadDestinationCatalogs, loadTelegramBotCatalog } from './app.js';
+import { $, ICONS, api, barkEndpoints, closeModal, confirmDialog, emailDestinations, errorDetails, formatBytes } from './app.js';
+import { errorMessage, escapeHtml, formControl, fullTime, isUnauthorized, loadDestinationCatalogs, loadTelegramBotCatalog } from './app.js';
 import { loadedTabs, openModal, telegramErrorMessage, telegramBots, toast } from './app.js';
 
 // ── Settings view ──
@@ -21,6 +21,7 @@ interface EditableDestination {
 
 const settingsView = (() => {
   let resendConfigured = false;
+  let aiKeyConfigured = false;
   const MODEL_PLACEHOLDER: Record<string, string> = {
     'workers-ai': '@cf/meta/llama-3.2-3b-instruct（留空使用默认）',
     'openai': 'gpt-4o-mini（留空使用默认）',
@@ -225,12 +226,43 @@ const settingsView = (() => {
 
   async function load() {
     try {
-      const [{ ai, email_sender: emailSender }] = await Promise.all([
+      const [{ ai, email_sender: emailSender, routing, storage, active_sessions: activeSessions }] = await Promise.all([
         api<SettingsResponse>('/settings'),
         refreshTelegramBots(),
         refreshDestinations(),
       ]);
       resendConfigured = Boolean(emailSender.resend_configured);
+      aiKeyConfigured = Boolean(ai.api_key_configured);
+      const sessionHelp = document.querySelector<HTMLElement>('#session-status-help');
+      if (sessionHelp) {
+        sessionHelp.textContent = typeof activeSessions === 'number' && activeSessions > 0
+          ? `当前共有 ${activeSessions} 个有效登录会话（会话有效期 7 天）。`
+          : '';
+      }
+      const receivingDomainInput = document.querySelector<HTMLInputElement>('#receiving-domain');
+      const wildcardModeSelect = document.querySelector<HTMLSelectElement>('#wildcard-mode');
+      const retentionSelect = document.querySelector<HTMLSelectElement>('#retention-days');
+      const storageHelp = document.querySelector<HTMLElement>('#storage-overview-help');
+      if (receivingDomainInput) {
+        receivingDomainInput.value = routing?.receiving_domain || '';
+      }
+      if (wildcardModeSelect) {
+        wildcardModeSelect.value = routing?.wildcard_mode === 'fallback' ? 'fallback' : 'always';
+      }
+      if (retentionSelect) {
+        const retentionVal = String(routing?.retention_days ?? 0);
+        if (![...retentionSelect.options].some((opt) => opt.value === retentionVal)) {
+          const customOption = document.createElement('option');
+          customOption.value = retentionVal;
+          customOption.textContent = `保留最近 ${retentionVal} 天`;
+          retentionSelect.appendChild(customOption);
+        }
+        retentionSelect.value = retentionVal;
+      }
+      if (storageHelp && storage) {
+        storageHelp.textContent = `当前存储：${storage.email_count} 封收件、${storage.sent_count} 封已发，约占 ${formatBytes(storage.approx_bytes)}。自动清理仅作用于收件箱存档，不影响发件与幂等记录。`;
+      }
+
       $<HTMLSelectElement>('#email-provider').value = emailSender.provider || 'resend';
       $<HTMLInputElement>('#email-from-address').value = emailSender.configured_address || '';
       $<HTMLInputElement>('#resend-api-key').value = '';
@@ -250,11 +282,21 @@ const settingsView = (() => {
       $('#cloudflare-email-status').textContent = emailSender.binding_configured
         ? 'EMAIL binding 已连接。'
         : '尚未连接 EMAIL binding；选择后邮件转发会失败。向任意目标发信需要 Workers Paid。';
-      $('#email-sender-status').textContent = `${sourceLabels[emailSender.source]}。发件域名必须已在所选服务中验证。`;
+      const lastTestSuffix = routing?.last_test_sent_at ? ` 最近测试通过于 ${fullTime(routing.last_test_sent_at)}。` : '';
+      $('#email-sender-status').textContent = `${sourceLabels[emailSender.source]}。发件域名必须已在所选服务中验证。${lastTestSuffix}`;
       $<HTMLSelectElement>('#ai-provider').value = ai.provider || 'none';
       $<HTMLInputElement>('#ai-model').value = ai.model || '';
       $<HTMLInputElement>('#ai-base').value = ai.base_url || '';
-      $<HTMLInputElement>('#ai-key').value = ai.api_key || '';
+      $<HTMLInputElement>('#ai-key').value = '';
+      $<HTMLInputElement>('#ai-key').disabled = false;
+      $<HTMLInputElement>('#ai-key').placeholder = aiKeyConfigured
+        ? `已配置 ${ai.api_key_hint}；留空保持不变`
+        : 'sk-...';
+      $('#ai-key-status').textContent = aiKeyConfigured
+        ? `当前已配置 ${ai.api_key_hint}，完整 Key 不会回显。`
+        : 'API Key 将保存在 D1 中，保存后不会回显。';
+      $<HTMLInputElement>('#ai-key-clear').checked = false;
+      $('#ai-key-clear-label').hidden = !aiKeyConfigured;
       syncEmailSenderFields();
       syncAiFields();
     } catch (err) {
@@ -322,6 +364,51 @@ const settingsView = (() => {
     $<HTMLSelectElement>('#email-provider').addEventListener('change', syncEmailSenderFields);
     $<HTMLInputElement>('#resend-key-clear').addEventListener('change', (event) => {
       $<HTMLInputElement>('#resend-api-key').disabled = (event.target as HTMLInputElement).checked;
+    });
+    $<HTMLInputElement>('#ai-key-clear').addEventListener('change', (event) => {
+      $<HTMLInputElement>('#ai-key').disabled = (event.target as HTMLInputElement).checked;
+    });
+    $('#revoke-other-sessions')?.addEventListener('click', async () => {
+      const confirmed = await confirmDialog({
+        title: '注销其他设备会话',
+        message: '确定注销除当前浏览器以外的所有登录会话吗？其他已登录设备将需要重新输入密码。',
+        confirmText: '确认注销',
+      });
+      if (!confirmed) return;
+      try {
+        const res = await api<{ revoked_count: number }>('/auth/logout-others', { method: 'POST' });
+        await load();
+        toast(res.revoked_count > 0 ? `已注销其他 ${res.revoked_count} 个登录会话` : '当前没有其他活跃会话', 'success');
+      } catch (error) {
+        if (!isUnauthorized(error)) toast(`操作失败：${errorMessage(error)}`, 'error');
+      }
+    });
+
+    $('#routing-settings-form')?.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const form = event.target as HTMLFormElement;
+      const receivingDomain = $<HTMLInputElement>('#receiving-domain').value.trim().toLowerCase();
+      const wildcardMode = $<HTMLSelectElement>('#wildcard-mode').value;
+      const retentionDays = Number($<HTMLSelectElement>('#retention-days').value) || 0;
+      const button = $<HTMLButtonElement>('button[type="submit"]', form);
+      button.disabled = true;
+      try {
+        await api('/settings/routing', {
+          method: 'PUT',
+          body: JSON.stringify({
+            receiving_domain: receivingDomain,
+            wildcard_mode: wildcardMode,
+            retention_days: retentionDays,
+          }),
+        });
+        loadedTabs.delete('rules');
+        await load();
+        toast('路由与保留策略已保存', 'success');
+      } catch (error) {
+        if (!isUnauthorized(error)) toast(`保存失败：${errorMessage(error)}`, 'error');
+      } finally {
+        button.disabled = false;
+      }
     });
 
     $('#email-sender-form').addEventListener('submit', async (event) => {
@@ -526,19 +613,22 @@ const settingsView = (() => {
     $('#ai-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const provider = $<HTMLSelectElement>('#ai-provider').value;
+      const clearApiKey = $<HTMLInputElement>('#ai-key-clear').checked;
       const payload = {
         provider,
         model: $<HTMLInputElement>('#ai-model').value.trim(),
         base_url: $<HTMLInputElement>('#ai-base').value.trim(),
-        api_key: $<HTMLInputElement>('#ai-key').value.trim(),
+        api_key: clearApiKey ? '' : $<HTMLInputElement>('#ai-key').value.trim(),
+        clear_api_key: clearApiKey,
       };
 
-      if (provider === 'openai' && !payload.api_key) {
-        toast('OpenAI 兼容接口需要填写 API Key', 'error');
+      const hasKeyAfterSave = Boolean(payload.api_key) || (aiKeyConfigured && !clearApiKey);
+      if (provider === 'openai' && !hasKeyAfterSave) {
+        toast('启用 OpenAI 兼容接口需要填写 API Key', 'error');
         return;
       }
-      if (payload.base_url && !/^https?:\/\//.test(payload.base_url)) {
-        toast('API Base URL 需以 http(s):// 开头', 'error');
+      if (payload.base_url && !/^https:\/\//i.test(payload.base_url)) {
+        toast('API Base URL 必须使用 https:// 协议', 'error');
         return;
       }
 
@@ -546,6 +636,7 @@ const settingsView = (() => {
       btn.disabled = true;
       try {
         await api('/settings/ai', { method: 'PUT', body: JSON.stringify(payload) });
+        await load();
         toast('模型配置已保存', 'success');
       } catch (err) {
         if (!isUnauthorized(err)) toast(`保存失败：${errorMessage(err)}`, 'error');

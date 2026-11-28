@@ -6,9 +6,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f6f5f8">
+  <meta name="robots" content="noindex, nofollow">
   <meta name="description" content="MailCast：自托管的邮件路由与通知中心">
   <title>MailCast · 控制台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%231f1e1b'/><rect x='7' y='9.5' width='18' height='13' rx='2.5' fill='none' stroke='white' stroke-width='2'/><path d='m7.8 11.4 7.1 5a2 2 0 0 0 2.2 0l7.1-5' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="manifest" href="/manifest.webmanifest">
   <script>
     // Apply the theme before first paint to avoid a flash of the wrong theme.
     (function () {
@@ -66,6 +69,9 @@
           <span class="brand-name">MailCast</span>
         </div>
         <div class="sidebar-tools">
+          <button type="button" id="shortcuts-btn" class="icon-btn" title="键盘快捷键（?）" aria-label="键盘快捷键">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15h6"/></svg>
+          </button>
           <button type="button" id="theme-btn" class="icon-btn" title="切换主题" aria-label="切换主题"></button>
           <button type="button" id="logout-btn" class="icon-btn" title="退出登录" aria-label="退出登录">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>
@@ -79,32 +85,32 @@
       </button>
 
       <nav class="tabs" role="tablist" aria-label="主导航">
-        <button type="button" class="tab tab-inbox active" role="tab" data-tab="emails" aria-selected="true">
+        <button type="button" id="main-tab-emails" class="tab tab-inbox active" role="tab" data-tab="emails" aria-controls="tab-emails" aria-selected="true">
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"/></svg>
           <span class="tab-label">收件箱</span>
           <span id="inbox-unread-count" class="tab-count" aria-hidden="true" hidden></span>
         </button>
-        <button type="button" class="tab" role="tab" data-tab="sent" aria-selected="false">
+        <button type="button" id="main-tab-sent" class="tab" role="tab" data-tab="sent" aria-controls="tab-sent" aria-selected="false" tabindex="-1">
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
           <span class="tab-label">已发送</span>
         </button>
-        <button type="button" class="tab" role="tab" data-tab="rules" aria-selected="false">
+        <button type="button" id="main-tab-rules" class="tab" role="tab" data-tab="rules" aria-controls="tab-rules" aria-selected="false" tabindex="-1">
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M8.5 6h2a3 3 0 0 1 3 3v0a3 3 0 0 0 3 3h-1"/><path d="M8.5 18h2a3 3 0 0 0 3-3v0a3 3 0 0 1 3-3"/></svg>
           <span class="tab-label">路由规则</span>
         </button>
-        <button type="button" class="tab" role="tab" data-tab="destinations" aria-selected="false">
+        <button type="button" id="main-tab-destinations" class="tab" role="tab" data-tab="destinations" aria-controls="tab-destinations" aria-selected="false" tabindex="-1">
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
           <span class="tab-label">推送目标</span>
         </button>
-        <button type="button" class="tab" role="tab" data-tab="agents" aria-selected="false">
+        <button type="button" id="main-tab-agents" class="tab" role="tab" data-tab="agents" aria-controls="tab-agents" aria-selected="false" tabindex="-1">
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
           <span class="tab-label">Agent 接入</span>
         </button>
-        <button type="button" class="tab" role="tab" data-tab="logs" aria-selected="false">
+        <button type="button" id="main-tab-logs" class="tab" role="tab" data-tab="logs" aria-controls="tab-logs" aria-selected="false" tabindex="-1">
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
           <span class="tab-label">日志</span>
         </button>
-        <button type="button" class="tab" role="tab" data-tab="settings" aria-selected="false">
+        <button type="button" id="main-tab-settings" class="tab" role="tab" data-tab="settings" aria-controls="tab-settings" aria-selected="false" tabindex="-1">
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>
           <span class="tab-label">设置</span>
         </button>
@@ -128,7 +134,7 @@
     <main class="main" id="main">
 
       <!-- ─── 收件箱 ─── -->
-      <section id="tab-emails" class="tab-panel active" role="tabpanel" aria-label="收件箱">
+      <section id="tab-emails" class="tab-panel active" role="tabpanel" aria-labelledby="main-tab-emails" aria-label="收件箱">
         <section id="setup-guide" class="panel setup-guide" aria-label="开始使用" hidden></section>
         <div class="inbox-shell" id="inbox-shell">
           <div class="inbox-pane-list">
@@ -136,6 +142,12 @@
               <h1 class="pane-title">收件箱</h1>
               <div class="inbox-list-head-right">
                 <span id="email-count" class="count-label"></span>
+                <button type="button" id="emails-mark-all-read" class="icon-btn" title="全部标为已读" aria-label="全部标为已读" hidden>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+                </button>
+                <button type="button" id="emails-batch-toggle" class="icon-btn" title="批量管理" aria-label="批量管理" aria-pressed="false">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="6" height="6" rx="1"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8M13 12h8M13 18h8"/></svg>
+                </button>
                 <button type="button" id="emails-refresh" class="icon-btn" title="刷新" aria-label="刷新">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
                 </button>
@@ -144,14 +156,24 @@
             <div class="inbox-list-search">
               <div class="search">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-                <input type="search" id="email-search" placeholder="按前缀筛选" autocomplete="off" spellcheck="false" aria-label="按收件前缀筛选">
+                <input type="search" id="email-search" placeholder="搜索主题、发件人、正文或前缀" autocomplete="off" spellcheck="false" aria-label="搜索主题、发件人、正文或前缀">
               </div>
               <div class="segmented inbox-filter-switch" role="group" aria-label="邮件状态筛选">
                 <button type="button" data-inbox-filter="all" aria-pressed="true">全部</button>
                 <button type="button" data-inbox-filter="unread" aria-pressed="false">未读</button>
               </div>
             </div>
-            <div id="emails-list" class="inbox-list" role="list" aria-live="polite"></div>
+            <div id="emails-batch-bar" class="inbox-batch-bar" hidden>
+              <label class="inbox-batch-check">
+                <input type="checkbox" id="emails-select-all">
+                <span id="emails-selected-count">已选 0 封</span>
+              </label>
+              <div class="inbox-batch-actions">
+                <button type="button" id="emails-batch-delete" class="btn btn-sm btn-danger" disabled>删除</button>
+                <button type="button" id="emails-batch-cancel" class="btn btn-sm btn-ghost">完成</button>
+              </div>
+            </div>
+            <div id="emails-list" class="inbox-list" role="list"></div>
             <div id="emails-state" class="panel-state" hidden></div>
             <div class="pagination inbox-pagination" id="emails-pagination" hidden>
               <button type="button" id="page-prev" class="btn btn-sm">上一页</button>
@@ -166,7 +188,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m2 7 8.97 5.7a2 2 0 0 0 2.06 0L22 7"/></svg>
               </span>
               <p>选择一封邮件查看正文</p>
-              <span>支持方向键 <kbd>↑</kbd> <kbd>↓</kbd> 快速切换</span>
+              <span>支持 <kbd>↑</kbd> <kbd>↓</kbd> 或 <kbd>j</kbd> <kbd>k</kbd> 切换，按 <kbd>?</kbd> 查看快捷键</span>
             </div>
           </section>
 
@@ -175,13 +197,16 @@
       </section>
 
       <!-- ─── 路由规则 ─── -->
-      <section id="tab-rules" class="tab-panel" role="tabpanel" aria-label="路由规则" hidden>
+      <section id="tab-rules" class="tab-panel" role="tabpanel" aria-labelledby="main-tab-rules" aria-label="路由规则" hidden>
         <header class="page-header routes-header">
           <div class="page-heading">
             <h1 class="page-title routes-title">路由规则</h1>
             <p id="routes-subtitle" class="page-desc routes-sub">每个收件地址收到的邮件会送往哪些出口</p>
           </div>
           <div class="page-actions routes-actions">
+            <button type="button" id="rules-refresh" class="icon-btn" title="刷新状态" aria-label="刷新路由规则与投递状态">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+            </button>
             <div class="segmented routes-view-switch" role="group" aria-label="路由视图">
               <button type="button" data-routes-view="table" aria-pressed="true">列表</button>
               <button type="button" data-routes-view="graph" aria-pressed="false">关系图</button>
@@ -193,14 +218,14 @@
           </div>
         </header>
         <div class="rules-panel" id="rules-panel" data-view="table">
-          <div id="rules-groups" class="rule-groups" aria-live="polite"></div>
+          <div id="rules-groups" class="rule-groups"></div>
           <div id="rules-graph" class="routing-graph"></div>
           <div id="rules-state" class="panel-state" hidden></div>
         </div>
       </section>
 
       <!-- ─── 推送目标 ─── -->
-      <section id="tab-destinations" class="tab-panel" role="tabpanel" aria-label="推送目标" hidden>
+      <section id="tab-destinations" class="tab-panel" role="tabpanel" aria-labelledby="main-tab-destinations" aria-label="推送目标" hidden>
         <header class="page-header destination-intro">
           <div class="page-heading">
             <h1 class="page-title">推送目标</h1>
@@ -297,7 +322,7 @@
       </section>
 
       <!-- ─── Agent 接入 ─── -->
-      <section id="tab-agents" class="tab-panel" role="tabpanel" aria-label="Agent 接入" hidden>
+      <section id="tab-agents" class="tab-panel" role="tabpanel" aria-labelledby="main-tab-agents" aria-label="Agent 接入" hidden>
         <header class="page-header">
           <div class="page-heading">
             <h1 class="page-title">Agent 接入</h1>
@@ -374,7 +399,7 @@
       </section>
 
       <!-- ─── 已发送 ─── -->
-      <section id="tab-sent" class="tab-panel" role="tabpanel" aria-label="已发送" hidden>
+      <section id="tab-sent" class="tab-panel" role="tabpanel" aria-labelledby="main-tab-sent" aria-label="已发送" hidden>
         <header class="page-header">
           <div class="page-heading">
             <h1 class="page-title">已发送</h1>
@@ -404,7 +429,7 @@
         </div>
 
         <div class="panel sent-panel">
-          <div id="sent-list" class="sent-list" aria-live="polite"></div>
+          <div id="sent-list" class="sent-list"></div>
           <div id="sent-state" class="panel-state" hidden></div>
         </div>
 
@@ -414,7 +439,7 @@
       </section>
 
       <!-- ─── 操作日志 ─── -->
-      <section id="tab-logs" class="tab-panel" role="tabpanel" aria-label="日志" hidden>
+      <section id="tab-logs" class="tab-panel" role="tabpanel" aria-labelledby="main-tab-logs" aria-label="日志" hidden>
         <header class="page-header">
           <div class="page-heading">
             <h1 class="page-title">日志</h1>
@@ -461,7 +486,7 @@
         </div>
 
         <div class="panel logs-panel">
-          <div id="logs-list" class="logs-stream" aria-live="polite"></div>
+          <div id="logs-list" class="logs-stream"></div>
           <div id="logs-state" class="panel-state" hidden></div>
         </div>
 
@@ -473,21 +498,58 @@
       </section>
 
       <!-- ─── 设置 ─── -->
-      <section id="tab-settings" class="tab-panel" role="tabpanel" aria-label="设置" hidden>
+      <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="main-tab-settings" aria-label="设置" hidden>
         <header class="page-header">
           <div class="page-heading">
             <h1 class="page-title">设置</h1>
-            <p class="page-desc">管理登录密码、外发邮件服务与 AI 摘要能力</p>
+            <p class="page-desc">管理登录会话、收件路由策略、外发邮件服务与 AI 摘要能力</p>
           </div>
         </header>
         <div class="settings-stack">
 
           <section class="panel settings-card">
             <div class="settings-card-intro">
-              <h2 class="card-title">管理密码</h2>
+              <h2 class="card-title">管理密码与登录会话</h2>
               <p class="card-desc">密码由 Cloudflare 管理。修改或忘记密码时，前往 Worker → Settings → Variables and Secrets，更新 <code>ADMIN_PASSWORD</code>（Secret）并部署。新密码生效后，所有设备需要重新登录（已签发的 Agent Token 保持有效，可在「Agent 接入」页吊销）。</p>
+              <small id="session-status-help" class="field-help"></small>
+            </div>
+            <div class="card-actions">
+              <button type="button" id="revoke-other-sessions" class="btn btn-sm">注销其他设备会话</button>
             </div>
           </section>
+
+          <form id="routing-settings-form" class="panel settings-card" novalidate>
+            <div class="settings-card-intro">
+              <h2 class="card-title">收件路由与保留策略</h2>
+              <p class="card-desc">显式固定收件主域名、控制通配符 <code>*</code> 规则的匹配方式，并按周期自动清理历史收件存档。</p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="receiving-domain">收件主域名</label>
+              <input id="receiving-domain" name="receiving_domain" type="text" placeholder="留空则从收件历史或发件地址自动推断" autocomplete="off" spellcheck="false">
+              <small class="field-help">例如 <code>example.com</code>。配置后引导页、路由规则与写信 Reply-To 将始终使用该域名。</small>
+            </div>
+            <div class="field">
+              <label class="field-label" for="wildcard-mode">通配符 <code>*</code> 规则行为</label>
+              <select id="wildcard-mode" name="wildcard_mode">
+                <option value="always">与专属前缀规则同时触发（默认）</option>
+                <option value="fallback">仅在未命中任何专属前缀规则时兜底触发</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="retention-days">收件历史保留时长</label>
+              <select id="retention-days" name="retention_days">
+                <option value="0">永久保留（不自动清理）</option>
+                <option value="30">保留最近 30 天</option>
+                <option value="90">保留最近 90 天</option>
+                <option value="180">保留最近 180 天</option>
+                <option value="365">保留最近 365 天</option>
+              </select>
+              <small id="storage-overview-help" class="field-help"></small>
+            </div>
+            <div class="card-actions">
+              <button type="submit" class="btn btn-primary">保存路由策略</button>
+            </div>
+          </form>
 
           <form id="email-sender-form" class="panel settings-card" novalidate>
             <div class="settings-card-intro">
@@ -547,7 +609,12 @@
             </div>
             <div class="field" data-ai-field="api_key" hidden>
               <label class="field-label" for="ai-key">API Key</label>
-              <input id="ai-key" name="api_key" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false">
+              <input id="ai-key" name="api_key" type="password" placeholder="sk-..." autocomplete="new-password" spellcheck="false">
+              <small id="ai-key-status" class="field-help">API Key 将保存在 D1 中，保存后不会回显。</small>
+              <label id="ai-key-clear-label" class="checkbox-row" hidden>
+                <input id="ai-key-clear" name="clear_api_key" type="checkbox">
+                <span>清除当前 AI API Key</span>
+              </label>
             </div>
             <div class="card-actions">
               <button type="submit" class="btn btn-primary">保存配置</button>
@@ -562,6 +629,7 @@
 
   <div id="modal-root"></div>
   <div id="toast-root" aria-live="polite"></div>
+  <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
   <script type="module" src="/app.js"></script>
 </body>
