@@ -7,7 +7,7 @@ MailCast 默认以公开 Deploy Button 模板运行。基础部署会创建 Work
 公开仓库可以使用以下链接：
 
 ```text
-https://deploy.workers.cloudflare.com/?url=https://github.com/LiaoGuoYin/mailcast
+https://deploy.workers.cloudflare.com/?url=https://github.com/LiaoGuoYin/MailCast
 ```
 
 部署页面会读取 `wrangler.toml`：
@@ -71,6 +71,9 @@ pnpm run deploy -- -c wrangler.prod.toml
 部署脚本会把 `-c` 同时传给 D1 migrations 和 `wrangler deploy`。
 
 - 配置文件必须放在仓库根目录：`main` 和 `assets` 的路径相对配置文件解析。
+- 本地配置要跟上模板的变化。模板新增的段落不会自动出现在本地配置里，漏掉时部署会成功，但功能静默失效。每次升级前与 `wrangler.toml` 对比，至少保证：
+  - `assets.run_worker_first` 包含 `"/api/*"`、`"/mcp"` 和 `"/.well-known/oauth-*"`。缺少 `/mcp` 时，Agent MCP 请求会被静态资源层拦截并返回 `405`。
+  - 包含 `[triggers]` 的 `crons = ["*/15 * * * *"]`。缺少时，定时清理、邮件保留期和自动重试都不会运行。部署输出中应出现 `schedule: */15 * * * *`。
 - 本地配置中的 bindings 和 vars 必须与线上一致。`wrangler deploy` 以配置文件为准，缺少的 binding（例如 `send_email`）会从线上 Worker 中移除。不确定线上配置时，先用 `wrangler versions view <版本 ID> --name <Worker 名>` 查看当前版本的 bindings。
 - 登录账号能访问多个 Cloudflare 账户时，在配置中写明 `account_id`，避免部署到错误的账户。
 - 该文件不进入 Git，换机器前请另行备份。
@@ -82,7 +85,7 @@ pnpm run deploy -- -c wrangler.prod.toml
 在 Cloudflare 控制台为每个 Worker 设置：
 
 1. 打开 **Workers & Pages**，选择该实例的 Worker → **Settings → Build**。
-2. **Git repository** 连接 `LiaoGuoYin/mailcast`，**Branch** 选 `main`。
+2. **Git repository** 连接 `LiaoGuoYin/MailCast`，**Branch** 选 `main`。
 3. **Build command** 留空，**Deploy command** 填 `pnpm run deploy`，**Root directory** 为 `/`。
 4. 保存后触发一次构建，在构建日志中确认出现 `迁移 <Worker 名> 的 D1 数据库` 和 `env.DB (inherited)`。
 
@@ -281,6 +284,51 @@ MailCast 不会在 Resend 和 Cloudflare 之间自动故障切换，避免供应
 本版本将默认发送服务改为 Resend。旧数据库中没有 `email_provider` 设置时也会选择 Resend，已有的 `EMAIL` binding 不会自动兜底。升级前请先准备 Resend 域名和 API Key；升级后登录设置页保存，或显式改选 Cloudflare Email Sending，再用“发送测试邮件”确认可以发出。
 
 `pnpm run deploy` 和 Workers Builds 会自动应用新的 migrations。`0002` 会把已有规则的前缀统一改为小写：此前含大写字母的前缀（如 `GitHub`）从未生效，升级后会开始匹配对应地址的邮件。
+
+`0006` 为三类规则加了唯一索引，建索引前会删除完全重复的规则（同一前缀指向同一目标的多条记录只保留最早一条），其余改动只新增列和索引，旧版本代码可以直接在新表结构上运行。升级前可以先检查是否有会被删除的重复规则，并记下 D1 Time Travel 书签以便恢复：
+
+```bash
+wrangler d1 execute <数据库名> --remote --command "SELECT prefix, destination_id, COUNT(*) FROM forward_rules GROUP BY 1, 2 HAVING COUNT(*) > 1"
+wrangler d1 time-travel info <数据库名>
+```
+
+同一版本开始，`wrangler.toml` 带有每 15 分钟一次的 Cron Trigger。用本地配置部署的实例需要自行补上 `[triggers]`，见上方“用本地配置部署已有实例”。
+
+## 安全防护、防环与定时维护
+
+### 登录防护与会话管理
+
+- 管理端登录失败按客户端 IP 限流（15 分钟内 5 次），并有全局突发熔断（5 分钟内 50 次）。超限返回 `429 Too Many Requests` 和 `Retry-After`。
+- 「设置 → 管理密码与登录会话」显示当前有效会话数，可一键注销除当前浏览器外的所有会话。
+- Resend API Key 和 AI API Key 保存后不会回显，页面只显示尾号。
+
+### 控制台安全头
+
+`public/_headers` 为控制台设置严格的 Content-Security-Policy、`X-Frame-Options: DENY` 和 `Referrer-Policy: no-referrer`。CSP 只放行两处外部来源：自定义域名上 Cloudflare 自动注入的 Web Analytics 脚本（`static.cloudflareinsights.com`）及其上报地址（`cloudflareinsights.com`）。修改 `public/index.html` 中的内联主题脚本后，需要同步更新 CSP 中对应的 `sha256-` 哈希，否则主题初始化会被拦截。
+
+### 防循环转发、子地址与附件
+
+- **防循环**：MailCast 转发出去的邮件带有 `X-MailCast-Forwarded: 1` 和 `Auto-Submitted: auto-forwarded`。收到带该标记、且发件人属于本实例发信身份或收件域名的邮件时，只存档，不再转发或推送。只看标记不看发件人，会让外部邮件伪造该头来屏蔽通知，所以两者都要满足。
+- **退信与自动回复**：退信、`Auto-Submitted: auto-replied` 等自动邮件不会触发邮件转发规则，避免退信风暴；Telegram 和 Bark 通知照常发送。
+- **本域目标**：在「设置 → 收件路由与保留策略」中填写了收件主域名后，该域名下的地址不能添加为邮件转发目标。
+- **`+` 子地址**：发往 `github+actions@example.com` 的邮件优先匹配 `github+actions` 规则，没有时回退到 `github`。
+- **附件**：通过 Resend 自动转发时，原邮件附件总大小不超过 8 MB 会随信转发；超出或通道不支持附件时，转发正文顶部会注明未包含的附件数。阅读页显示附件清单，并把小型 `cid:` 内嵌图转为 `data:` URI 内联显示。
+
+### 入库失败兜底
+
+邮件写入 D1 失败时（例如单行过大或数据库已满），Worker 先尝试只写精简元数据。仍然失败时：
+
+- 配置了可选变量 `FALLBACK_EMAIL_ADDRESS`，把原邮件转发到该地址。
+- 没有配置，返回临时失败，让发件方邮件服务器稍后重试，不会静默丢信。
+
+### 定时维护（Cron）
+
+每 15 分钟运行一次：
+
+- 清理过期登录会话，删除 90 天前的审计日志。
+- 按「设置 → 收件路由与保留策略」中的保留时长删除过期邮件（默认永久保留，不删除）。
+- 对首次投递临时失败的自动规则退避重试，最多共 3 次。
+- 分批回填旧邮件的信头 `From` 地址。
 
 ## 自定义控制台域名
 
