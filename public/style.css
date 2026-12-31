@@ -4380,6 +4380,63 @@ a.build-version:hover { color: var(--text); }
 .mcp-token-meta code { font-size: 11.5px; color: var(--text-2); }
 .mcp-sep { color: var(--border-strong); }
 
+.mcp-tag.is-oauth {
+  border-color: var(--accent-soft-2);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+.mcp-token-note { margin: 0; font-size: 12px; line-height: 1.55; color: var(--text-3); }
+.mcp-token-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.mcp-token-actions .btn svg { width: 13px; height: 13px; }
+@media (max-width: 640px) {
+  .mcp-token-row { flex-wrap: wrap; }
+  .mcp-token-actions { width: 100%; justify-content: flex-end; }
+}
+
+/* Numbered ChatGPT / OAuth setup steps on the service card. */
+.mcp-oauth-steps {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-2);
+}
+
+/* OAuth consent: who is asking and where the result goes. */
+.mcp-consent-client { display: flex; align-items: center; gap: 12px; }
+.mcp-consent-client strong { font-size: 15px; font-weight: 600; }
+.mcp-consent-client .mcp-token-tags { margin-top: 4px; }
+.mcp-consent-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+.mcp-consent-icon svg { width: 18px; height: 18px; }
+.mcp-consent-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font-size: 13px;
+}
+.mcp-consent-facts dt { color: var(--text-3); }
+.mcp-consent-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+.mcp-consent-facts code { font-size: 12.5px; padding: 0; border: 0; background: none; }
+
+.mcp-scope.is-disabled { cursor: not-allowed; opacity: 0.6; }
+.mcp-scope-off { font-style: normal; color: var(--text-3); }
+
 /* Destructive actions stay quiet until hovered. */
 .btn.mcp-danger-link { color: var(--text-2); }
 .btn.mcp-danger-link:hover:not(:disabled) {

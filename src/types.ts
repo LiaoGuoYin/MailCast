@@ -157,6 +157,7 @@ export type SentEmailStatus = 'success' | 'failed';
 export type AgentScope = 'mail:read' | 'mail:send';
 export type AgentRecipientPolicy = 'allowlist' | 'any';
 export type AgentTokenKind = 'static' | 'oauth';
+export type AgentTokenCopyState = 'available' | 'legacy' | 'key_changed' | 'oauth';
 
 export interface AgentTokenRow {
   id: number;
@@ -164,6 +165,10 @@ export interface AgentTokenRow {
   kind: AgentTokenKind;
   token_hash: string;
   token_hint: string;
+  token_ciphertext: string;
+  oauth_client_id: string;
+  oauth_client_name: string;
+  oauth_redirect_uri: string;
   scopes: string;
   prefixes: string;
   allow_plus_tags: number;
@@ -184,6 +189,13 @@ export interface AgentTokenSummary {
   name: string;
   kind: AgentTokenKind;
   token_hint: string;
+  // Whether the console can copy this token again: `available` (sealed under
+  // the current key), `legacy` (created before sealing, hash only),
+  // `key_changed` (sealed under a previous ADMIN_PASSWORD), or `oauth` (the
+  // client holds the credentials).
+  copy_state: AgentTokenCopyState;
+  oauth_client_name: string;
+  oauth_redirect_host: string;
   scopes: AgentScope[];
   prefixes: string[];
   allow_plus_tags: boolean;

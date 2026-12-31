@@ -328,6 +328,12 @@ export interface AgentTokenSummary {
   name: string;
   kind: 'static' | 'oauth';
   token_hint: string;
+  // available: the console can copy it again. legacy: created before
+  // recoverable storage, hash only. key_changed: sealed under a previous
+  // admin password. oauth: an OAuth grant, whose credentials the client holds.
+  copy_state: 'available' | 'legacy' | 'key_changed' | 'oauth';
+  oauth_client_name: string;
+  oauth_redirect_host: string;
   scopes: AgentScope[];
   prefixes: string[];
   allow_plus_tags: boolean;
@@ -364,10 +370,31 @@ export interface McpAdminResponse {
   };
 }
 
-// POST /settings/mcp/tokens
+// POST /settings/mcp/tokens, /tokens/:id/reveal, /tokens/:id/reissue
 export interface CreatedAgentTokenResponse {
   token: string;
   item: AgentTokenSummary;
+}
+
+// POST /settings/mcp/oauth/preview
+export interface OAuthConsentPreview {
+  client: {
+    client_id: string;
+    client_host: string;
+    client_name: string;
+    client_uri: string;
+    source: 'metadata' | 'registered';
+    redirect_uri: string;
+    redirect_host: string;
+  };
+  requested_scopes: AgentScope[];
+  resource: string;
+  mcp_enabled: boolean;
+}
+
+// POST /settings/mcp/oauth/approve, /deny
+export interface OAuthDecisionResponse {
+  redirect_to: string;
 }
 
 // GET /logs

@@ -292,6 +292,8 @@ wrangler d1 execute <数据库名> --remote --command "SELECT prefix, destinatio
 wrangler d1 time-travel info <数据库名>
 ```
 
+`0007` 为 MCP 增加 OAuth 2.1 授权和可再次复制的 Token：新建 `oauth_clients`、`oauth_codes`、`oauth_tokens` 三张表，并给 `agent_tokens` 加了几列，只新增不改动旧数据。升级前创建的 Token 只保存了哈希，无法再次复制，列表里会提示，可以按相同权限「生成可复制的新 Token」，原 Token 继续有效，确认客户端换好后再手动吊销。OAuth 端点只用到已有的 `/api/*` 和 `/.well-known/oauth-*`，用本地配置部署的实例不需要改 `run_worker_first`。
+
 同一版本开始，`wrangler.toml` 带有每 15 分钟一次的 Cron Trigger。用本地配置部署的实例需要自行补上 `[triggers]`，见上方“用本地配置部署已有实例”。
 
 ## 安全防护、防环与定时维护
@@ -301,6 +303,24 @@ wrangler d1 time-travel info <数据库名>
 - 管理端登录失败按客户端 IP 限流（15 分钟内 5 次），并有全局突发熔断（5 分钟内 50 次）。超限返回 `429 Too Many Requests` 和 `Retry-After`。
 - 「设置 → 管理密码与登录会话」显示当前有效会话数，可一键注销除当前浏览器外的所有会话。
 - Resend API Key 和 AI API Key 保存后不会回显，页面只显示尾号。
+
+### MCP 的 OAuth 授权与 Token 复制
+
+ChatGPT 等云端连接器不能填写固定 API Key，改用 OAuth 2.1 连接 `/mcp`：
+
+1. 在连接器里填服务器地址 `https://<控制台域名>/mcp`，认证方式选 OAuth，Client ID / Secret 留空。
+2. 连接器读取 `/.well-known/oauth-protected-resource/mcp` 和 `/.well-known/oauth-authorization-server`，用 Client ID Metadata Document（ChatGPT）或动态注册（`/api/oauth/register`）识别自己。
+3. 浏览器跳到 MailCast 控制台的授权页。未登录时先登录，再确认应用名称、回调域名，以及允许访问的前缀、权限和发信白名单。只授权你自己刚发起的连接。
+4. 批准后连接器拿到 1 小时有效的 Access Token 和 30 天、每次刷新都轮换的 Refresh Token。
+
+安全约束：
+
+- 只支持授权码 + PKCE（S256），授权码 5 分钟内一次有效；重复使用授权码或旧 Refresh Token 会吊销整个授权。
+- Access Token 绑定到本实例的 `/mcp`（RFC 8707 resource），换域名或换实例无法使用；权限只能等于或少于管理员批准的范围。
+- 无效的授权请求只显示错误页，不会跳回客户端，避免开放重定向；授权页的批准接口需要管理员会话且拒绝跨站请求。
+- 授权以「OAuth」标记出现在 Token 列表，额度、审计和「吊销全部」与普通 Token 一致，点「断开」立即失效。
+
+固定 Token 仍然可用，并且可以随时再次复制：创建时用 AES-256-GCM 加密保存一份，密钥由 `ADMIN_PASSWORD` 经 HKDF 派生，不额外占用 Secret。只拿到 D1 数据（导出、备份）无法解密。每次复制都会写入审计日志，日志里不含 Token 本身。更换 `ADMIN_PASSWORD` 后旧密文无法解密，Token 本身照常可用，列表会提示「生成可复制的新 Token」。
 
 ### 控制台安全头
 
@@ -325,7 +345,7 @@ wrangler d1 time-travel info <数据库名>
 
 每 15 分钟运行一次：
 
-- 清理过期登录会话，删除 90 天前的审计日志。
+- 清理过期登录会话，删除 90 天前的审计日志，以及过期的 OAuth 授权码、Token 和 7 天未完成授权的动态注册客户端。
 - 按「设置 → 收件路由与保留策略」中的保留时长删除过期邮件（默认永久保留，不删除）。
 - 对首次投递临时失败的自动规则退避重试，最多共 3 次。
 - 分批回填旧邮件的信头 `From` 地址。

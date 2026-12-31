@@ -10,6 +10,7 @@ import { logsView } from './logs-view.js';
 import { settingsView } from './settings-view.js';
 import { agentsView } from './agents-view.js';
 import { sentView } from './sent-view.js';
+import { openOAuthConsentIfRequested } from './oauth-consent.js';
 
 // ═══════════════════════════════════════════════
 // MailCast — console app
@@ -419,6 +420,8 @@ function showApp() {
   loadActiveTab();
   if (activeTab !== 'emails') void emailsView.loadUnreadCount();
   void loadBuildMetadata();
+  // An MCP client sent the administrator here to approve an OAuth request.
+  void openOAuthConsentIfRequested();
 }
 
 let buildMetadataLoaded = false;

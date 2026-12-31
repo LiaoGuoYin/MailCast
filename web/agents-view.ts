@@ -1,3 +1,4 @@
+import { bindPolicyFields, policyFieldsHtml } from './agent-policy-form.js';
 import type { AgentTokenSummary, CreatedAgentTokenResponse, McpAdminResponse } from './api-types.js';
 import { $, ICONS, api, closeModal, confirmDialog, copyText, errorMessage, escapeHtml } from './app.js';
 import { fullTime, isUnauthorized, openModal, relTime, toast } from './app.js';
@@ -16,12 +17,31 @@ interface Snippet {
 // the variable is set.
 const TOKEN_PLACEHOLDER = '${MAILCAST_MCP_TOKEN}';
 
-const EXPIRY_OPTIONS = [
-  { value: '30', label: '30 天' },
-  { value: '90', label: '90 天' },
-  { value: '365', label: '1 年' },
-  { value: '', label: '永不过期' },
-];
+// Copying needs the plaintext, so it is fetched per click from an audited
+// endpoint and kept only in the open modal; nothing is cached or stored.
+function maskToken(token: string): string {
+  return `${token.slice(0, 3)}${'•'.repeat(16)}${token.slice(-4)}`;
+}
+
+// Safari only lets a page write the clipboard inside the click handler.
+// ClipboardItem accepts a promise, so the reveal request can resolve after
+// the handler returns; other browsers fall back to writeText once it does.
+async function copyLater(getText: () => Promise<string>, label: string): Promise<void> {
+  const textPromise = getText();
+  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'text/plain': textPromise.then((text) => new Blob([text], { type: 'text/plain' })) }),
+      ]);
+      toast(`${label}已复制`, 'success');
+      return;
+    } catch {
+      // Rethrows here if the reveal itself failed; otherwise retry below.
+      await textPromise;
+    }
+  }
+  await copyText(await textPromise, label);
+}
 
 const agentsView = (() => {
   let mcpData: McpAdminResponse | null = null;
@@ -59,8 +79,11 @@ const agentsView = (() => {
   // One code block with client tabs and a copy button in its header bar,
   // shared by the page (placeholder token) and the created-token modal (real
   // token) so both show the same thing in the same place.
-  function mountSnippet(host: HTMLElement, token: string) {
+  // `display` is what the block shows; the copy button always copies the
+  // real value, so a masked token never ends up in a client config.
+  function mountSnippet(host: HTMLElement, token: string, display = token) {
     const snippets = buildSnippets(token);
+    let shown = buildSnippets(display);
     let current: ClientKey = 'json';
     host.innerHTML = `
       <div class="mcp-snippet">
@@ -71,7 +94,7 @@ const agentsView = (() => {
           </div>
           <button type="button" class="mcp-snippet-copy" data-snippet-copy>${ICONS.copy}<span>复制</span></button>
         </div>
-        <pre class="mcp-snippet-code"><code>${escapeHtml(snippets[current].code)}</code></pre>
+        <pre class="mcp-snippet-code"><code>${escapeHtml(shown[current].code)}</code></pre>
       </div>`;
 
     const code = $('.mcp-snippet-code code', host);
@@ -81,12 +104,49 @@ const agentsView = (() => {
         host.querySelectorAll<HTMLButtonElement>('[data-client]').forEach((other) => {
           other.setAttribute('aria-selected', String(other === tab));
         });
-        code.textContent = snippets[current].code;
+        code.textContent = shown[current].code;
       });
     });
     $('[data-snippet-copy]', host).addEventListener('click', () => {
       void copyText(snippets[current].code, `${snippets[current].label} 配置`);
     });
+    return {
+      setRevealed(revealed: boolean) {
+        shown = buildSnippets(revealed ? token : display);
+        code.textContent = shown[current].code;
+      },
+    };
+  }
+
+  // A masked secret with show/hide and copy. Revealing it also unmasks the
+  // snippet below so the two never disagree.
+  function secretFieldHtml(token: string): string {
+    return `
+      <div class="mcp-copy-field mcp-secret-field">
+        <code data-secret-value>${escapeHtml(maskToken(token))}</code>
+        <button type="button" class="icon-btn" data-secret-toggle aria-pressed="false" title="显示 Token" aria-label="显示 Token">${ICONS.eye}</button>
+        <button type="button" class="icon-btn" data-secret-copy title="复制 Token" aria-label="复制 Token">${ICONS.copy}</button>
+      </div>`;
+  }
+
+  function bindSecretField(overlay: HTMLElement, token: string, onReveal: (revealed: boolean) => void) {
+    const value = $('[data-secret-value]', overlay);
+    const toggle = $<HTMLButtonElement>('[data-secret-toggle]', overlay);
+    toggle.addEventListener('click', () => {
+      const revealed = toggle.getAttribute('aria-pressed') !== 'true';
+      toggle.setAttribute('aria-pressed', String(revealed));
+      const label = revealed ? '隐藏 Token' : '显示 Token';
+      toggle.title = label;
+      toggle.setAttribute('aria-label', label);
+      toggle.innerHTML = revealed ? ICONS.eyeOff : ICONS.eye;
+      value.textContent = revealed ? token : maskToken(token);
+      onReveal(revealed);
+    });
+    $('[data-secret-copy]', overlay).addEventListener('click', () => void copyText(token, 'Token'));
+  }
+
+  async function revealToken(id: number): Promise<CreatedAgentTokenResponse> {
+    return api<CreatedAgentTokenResponse>(`/settings/mcp/tokens/${id}/reveal`, { method: 'POST' });
   }
 
   function tokenRow(token: AgentTokenSummary): string {
@@ -104,8 +164,11 @@ const agentsView = (() => {
           : `白名单 ${token.recipient_allowlist.length}`}</span>`
         : '',
     ].join('');
+    const isOAuth = token.kind === 'oauth';
     const meta = [
-      `<code>${escapeHtml(token.token_hint)}</code>`,
+      isOAuth
+        ? `回调 ${escapeHtml(token.oauth_redirect_host || '未知')}`
+        : `<code>${escapeHtml(token.token_hint)}</code>`,
       token.last_used_at
         ? `${escapeHtml(relTime(token.last_used_at))}使用${token.last_used_ip ? ` · ${escapeHtml(token.last_used_ip)}` : ''}`
         : '尚未使用',
@@ -118,15 +181,45 @@ const agentsView = (() => {
         <div class="mcp-token-main">
           <div class="mcp-token-title">
             <strong>${escapeHtml(token.name)}</strong>
+            ${isOAuth ? '<span class="mcp-tag is-oauth">OAuth</span>' : ''}
             <span class="mcp-state is-${escapeHtml(token.status)}">${statusLabel}</span>
           </div>
           <div class="mcp-token-tags">${prefixTags}${token.allow_plus_tags && !allPrefixes ? '<span class="mcp-tag mono">+tag</span>' : ''}${scopeTags}</div>
           <div class="mcp-token-meta">${meta}</div>
+          ${token.status === 'active' ? copyNote(token) : ''}
         </div>
-        ${token.status === 'active'
-          ? `<button type="button" class="btn btn-sm btn-ghost mcp-danger-link" data-revoke-token="${token.id}">吊销</button>`
-          : ''}
+        ${token.status === 'active' ? tokenActions(token) : ''}
       </article>`;
+  }
+
+  function copyNote(token: AgentTokenSummary): string {
+    if (token.copy_state === 'legacy') {
+      return '<p class="mcp-token-note">创建于旧版本，只保存了哈希，无法再次复制。可以按相同权限生成一个可复制的新 Token，原 Token 继续有效。</p>';
+    }
+    if (token.copy_state === 'key_changed') {
+      return '<p class="mcp-token-note">管理密码更换后无法解密，Token 本身仍然有效。可以按相同权限生成一个可复制的新 Token。</p>';
+    }
+    return '';
+  }
+
+  function tokenActions(token: AgentTokenSummary): string {
+    const revoke = `<button type="button" class="btn btn-sm btn-ghost mcp-danger-link" data-revoke-token="${token.id}">${token.kind === 'oauth' ? '断开' : '吊销'}</button>`;
+    if (token.copy_state === 'available') {
+      return `
+        <div class="mcp-token-actions">
+          <button type="button" class="btn btn-sm" data-copy-token="${token.id}">${ICONS.copy}<span>复制</span></button>
+          <button type="button" class="btn btn-sm btn-ghost" data-config-token="${token.id}">配置</button>
+          ${revoke}
+        </div>`;
+    }
+    if (token.copy_state === 'legacy' || token.copy_state === 'key_changed') {
+      return `
+        <div class="mcp-token-actions">
+          <button type="button" class="btn btn-sm btn-ghost" data-reissue-token="${token.id}">生成可复制的新 Token</button>
+          ${revoke}
+        </div>`;
+    }
+    return `<div class="mcp-token-actions">${revoke}</div>`;
   }
 
   function render() {
@@ -156,7 +249,7 @@ const agentsView = (() => {
         <div class="mcp-empty">
           <span class="mcp-empty-icon">${ICONS.key}</span>
           <strong>还没有 Token</strong>
-          <small>新建一个 Token，再把配置粘贴进 Claude Code 或 Codex。</small>
+          <small>新建一个 Token，再把配置粘贴进 Claude Code 或 Codex；ChatGPT 通过 OAuth 连接，不需要 Token。</small>
         </div>`;
   }
 
@@ -181,23 +274,28 @@ const agentsView = (() => {
     await refresh();
   }
 
-  function openCreatedModal(created: CreatedAgentTokenResponse) {
+  // Shows a token with its client configs. Used right after creating one and
+  // from the list's 配置 button; the token stays masked until asked for.
+  function openTokenModal(created: CreatedAgentTokenResponse, { justCreated = false } = {}) {
+    const copyable = created.item.copy_state === 'available';
+    const notice = !justCreated
+      ? '已从加密存储取出。默认隐藏显示，复制按钮始终复制完整值。'
+      : copyable
+        ? 'Token 默认隐藏显示。以后也可以在列表里点「复制」或「配置」再次取用。'
+        : '完整 Token 只显示这一次。关闭前请复制，或直接把下方配置粘贴进客户端。';
     const overlay = openModal(`
       <div class="modal-header">
         <div class="modal-heading">
-          <h3 class="modal-title">Token 已创建</h3>
+          <h3 class="modal-title">${justCreated ? 'Token 已创建' : '客户端配置'}</h3>
           <p class="modal-subtitle">${escapeHtml(created.item.name)}</p>
         </div>
         <button type="button" class="icon-btn" data-act="close" title="关闭" aria-label="关闭">${ICONS.close}</button>
       </div>
       <div class="modal-body mcp-modal-body">
-        <p class="mcp-notice">${ICONS.alert}<span>完整 Token 只显示这一次。关闭前请复制，或直接把下方配置粘贴进客户端。</span></p>
+        <p class="mcp-notice">${ICONS.alert}<span>${notice}</span></p>
         <div class="field">
           <span class="field-label">Token</span>
-          <div class="mcp-copy-field">
-            <code>${escapeHtml(created.token)}</code>
-            <button type="button" class="icon-btn" data-copy-token title="复制 Token" aria-label="复制 Token">${ICONS.copy}</button>
-          </div>
+          ${secretFieldHtml(created.token)}
         </div>
         <div class="field">
           <span class="field-label">客户端配置</span>
@@ -209,13 +307,11 @@ const agentsView = (() => {
       </div>
     `);
     overlay.querySelectorAll('[data-act="close"]').forEach((btn) => btn.addEventListener('click', closeModal));
-    $('[data-copy-token]', overlay).addEventListener('click', () => void copyText(created.token, 'Token'));
-    mountSnippet($('[data-snippet-host]', overlay), created.token);
+    const snippet = mountSnippet($('[data-snippet-host]', overlay), created.token, maskToken(created.token));
+    bindSecretField(overlay, created.token, (revealed) => snippet.setRevealed(revealed));
   }
 
   function openCreateModal() {
-    const knownPrefixes = mcpData?.known_prefixes ?? [];
-    const defaultPrefix = knownPrefixes[0] || 'agent';
     const overlay = openModal(`
       <form id="mcp-create-token-form" novalidate>
         <div class="modal-header">
@@ -226,71 +322,7 @@ const agentsView = (() => {
           <button type="button" class="icon-btn" data-act="close" title="关闭" aria-label="关闭">${ICONS.close}</button>
         </div>
         <div class="modal-body mcp-modal-body">
-          <div class="field">
-            <label class="field-label" for="mcp-token-name">名称</label>
-            <input id="mcp-token-name" type="text" maxlength="60" placeholder="例如：Codex 本机 / 注册验证码" autocomplete="off" required>
-          </div>
-
-          <div class="field">
-            <label class="field-label" for="mcp-token-prefixes">可访问的前缀</label>
-            <input id="mcp-token-prefixes" type="text" value="${escapeHtml(defaultPrefix)}" placeholder="agent, ci" autocomplete="off" spellcheck="false" required>
-            <div class="mcp-chips" role="group" aria-label="常用前缀">
-              ${knownPrefixes.slice(0, 12).map((p) => `<button type="button" class="mcp-chip" data-prefix="${escapeHtml(p)}" aria-pressed="false">${escapeHtml(p)}</button>`).join('')}
-              <button type="button" class="mcp-chip is-wildcard" data-prefix="*" aria-pressed="false">全部 *</button>
-            </div>
-            <label class="checkbox-row mcp-subtle-check">
-              <input id="mcp-token-plus-tags" type="checkbox" checked>
-              <span>读取时包含 +tag 子地址，例如 ci 也能读 ci+github@</span>
-            </label>
-          </div>
-
-          <div class="field">
-            <span class="field-label">权限</span>
-            <div class="mcp-scope-grid">
-              <label class="mcp-scope">
-                <input id="mcp-scope-read" type="checkbox" checked>
-                <span class="mcp-scope-text"><strong>读取邮件</strong><small>查信、读信、等待验证码</small></span>
-              </label>
-              <label class="mcp-scope">
-                <input id="mcp-scope-send" type="checkbox">
-                <span class="mcp-scope-text"><strong>发送与回复</strong><small>发新信、回复、查看发件记录</small></span>
-              </label>
-            </div>
-          </div>
-
-          <div id="mcp-send-guardrails" class="mcp-guardrails" hidden>
-            <div class="field">
-              <label class="field-label" for="mcp-recipient-policy">收件人</label>
-              <select id="mcp-recipient-policy">
-                <option value="allowlist">只能发给白名单（推荐）</option>
-                <option value="any">可以发给任意地址</option>
-              </select>
-            </div>
-            <div class="field" id="mcp-allowlist-field">
-              <label class="field-label" for="mcp-recipient-allowlist">白名单</label>
-              <textarea id="mcp-recipient-allowlist" rows="3" placeholder="alice@example.com&#10;@company.com" spellcheck="false"></textarea>
-              <small class="field-help">每行一个完整地址，或用 @company.com 放行整个域名。</small>
-            </div>
-            <div class="mcp-limit-grid">
-              <div class="field">
-                <label class="field-label" for="mcp-limit-hour">每小时上限</label>
-                <input id="mcp-limit-hour" type="number" min="1" max="1000" value="10">
-              </div>
-              <div class="field">
-                <label class="field-label" for="mcp-limit-day">每日上限</label>
-                <input id="mcp-limit-day" type="number" min="1" max="10000" value="30">
-              </div>
-            </div>
-          </div>
-
-          <div class="field">
-            <span class="field-label">有效期</span>
-            <div class="segmented mcp-expiry" role="group" aria-label="有效期">
-              ${EXPIRY_OPTIONS.map((o) => `<button type="button" data-expiry="${o.value}" aria-pressed="${o.value === '90'}">${o.label}</button>`).join('')}
-            </div>
-          </div>
-
-          <div id="mcp-risk-warning" class="mcp-notice is-risk" role="alert" hidden></div>
+          ${policyFieldsHtml({ knownPrefixes: mcpData?.known_prefixes ?? [] })}
         </div>
         <div class="modal-footer">
           <button type="button" class="btn" data-act="close">取消</button>
@@ -298,64 +330,8 @@ const agentsView = (() => {
         </div>
       </form>
     `);
-
-    const prefixesInput = $<HTMLInputElement>('#mcp-token-prefixes', overlay);
-    const readCheck = $<HTMLInputElement>('#mcp-scope-read', overlay);
-    const sendCheck = $<HTMLInputElement>('#mcp-scope-send', overlay);
-    const policySelect = $<HTMLSelectElement>('#mcp-recipient-policy', overlay);
-    const riskWarning = $('#mcp-risk-warning', overlay);
-    let expiry = '90';
-
-    const parsePrefixes = () => prefixesInput.value
-      .split(/[,\s]+/)
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-
-    // The text input is the single source of truth; chips only mirror it, so
-    // typing a known prefix by hand lights its chip too.
-    const sync = () => {
-      const prefixes = parsePrefixes();
-      overlay.querySelectorAll<HTMLButtonElement>('[data-prefix]').forEach((chip) => {
-        chip.setAttribute('aria-pressed', String(prefixes.includes(chip.dataset.prefix ?? '')));
-      });
-      const canSend = sendCheck.checked;
-      $('#mcp-send-guardrails', overlay).hidden = !canSend;
-      $('#mcp-allowlist-field', overlay).hidden = policySelect.value !== 'allowlist';
-
-      const warnings: string[] = [];
-      if (prefixes.includes('*')) warnings.push('「全部 *」可以访问实例里所有收件地址。');
-      if (readCheck.checked && canSend && policySelect.value === 'any') {
-        warnings.push('同时能读信、又能发往任意地址：如果邮件里藏有 Prompt Injection，Agent 可能把内容转发出去。建议改用白名单。');
-      }
-      riskWarning.innerHTML = warnings.length ? `${ICONS.alert}<span>${warnings.map(escapeHtml).join(' ')}</span>` : '';
-      riskWarning.hidden = warnings.length === 0;
-    };
-
     overlay.querySelectorAll('[data-act="close"]').forEach((btn) => btn.addEventListener('click', closeModal));
-    overlay.querySelectorAll<HTMLButtonElement>('[data-prefix]').forEach((chip) => {
-      chip.addEventListener('click', () => {
-        const value = chip.dataset.prefix ?? '';
-        const current = parsePrefixes();
-        let next: string[];
-        if (current.includes(value)) next = current.filter((p) => p !== value);
-        else if (value === '*') next = ['*'];
-        else next = [...current.filter((p) => p !== '*'), value];
-        prefixesInput.value = next.join(', ');
-        sync();
-      });
-    });
-    overlay.querySelectorAll<HTMLButtonElement>('[data-expiry]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        expiry = btn.dataset.expiry ?? '';
-        overlay.querySelectorAll<HTMLButtonElement>('[data-expiry]').forEach((other) => {
-          other.setAttribute('aria-pressed', String(other === btn));
-        });
-      });
-    });
-    [prefixesInput, readCheck, sendCheck, policySelect].forEach((el) => {
-      el.addEventListener(el === prefixesInput ? 'input' : 'change', sync);
-    });
-    sync();
+    const policy = bindPolicyFields(overlay);
 
     const form = $<HTMLFormElement>('#mcp-create-token-form', overlay);
     form.addEventListener('submit', async (event) => {
@@ -365,27 +341,11 @@ const agentsView = (() => {
       try {
         const created = await api<CreatedAgentTokenResponse>('/settings/mcp/tokens', {
           method: 'POST',
-          body: JSON.stringify({
-            name: $<HTMLInputElement>('#mcp-token-name', form).value.trim(),
-            scopes: [
-              ...(readCheck.checked ? ['mail:read'] : []),
-              ...(sendCheck.checked ? ['mail:send'] : []),
-            ],
-            prefixes: parsePrefixes(),
-            allow_plus_tags: $<HTMLInputElement>('#mcp-token-plus-tags', form).checked,
-            recipient_policy: policySelect.value,
-            recipient_allowlist: $<HTMLTextAreaElement>('#mcp-recipient-allowlist', form).value
-              .split(/[\n,]+/)
-              .map((item) => item.trim())
-              .filter(Boolean),
-            send_limit_hour: Number($<HTMLInputElement>('#mcp-limit-hour', form).value) || 10,
-            send_limit_day: Number($<HTMLInputElement>('#mcp-limit-day', form).value) || 30,
-            expires_in_days: expiry ? Number(expiry) : null,
-          }),
+          body: JSON.stringify(policy.collect()),
         });
         closeModal();
         await refresh();
-        openCreatedModal(created);
+        openTokenModal(created, { justCreated: true });
       } catch (error) {
         if (!isUnauthorized(error)) toast(`创建失败：${errorMessage(error)}`, 'error');
       } finally {
@@ -394,6 +354,45 @@ const agentsView = (() => {
     });
 
     $('#mcp-token-name', overlay).focus();
+  }
+
+  async function reissue(token: AgentTokenSummary, button: HTMLButtonElement) {
+    const confirmed = await confirmDialog({
+      title: '生成可复制的新 Token',
+      message: `会按「${token.name}」的前缀、权限和到期时间生成一个新 Token，以后可以随时复制。原 Token（${token.token_hint}）不会被吊销，换好客户端配置后可以再手动吊销它。`,
+      confirmText: '生成',
+    });
+    if (!confirmed) return;
+    button.disabled = true;
+    try {
+      const created = await api<CreatedAgentTokenResponse>(`/settings/mcp/tokens/${token.id}/reissue`, { method: 'POST' });
+      await refresh();
+      openTokenModal(created, { justCreated: true });
+    } catch (error) {
+      if (!isUnauthorized(error)) toast(`生成失败：${errorMessage(error)}`, 'error');
+      button.disabled = false;
+    }
+  }
+
+  async function revoke(token: AgentTokenSummary, button: HTMLButtonElement) {
+    const isOAuth = token.kind === 'oauth';
+    const confirmed = await confirmDialog({
+      title: isOAuth ? '断开 OAuth 连接' : '吊销 Token',
+      message: isOAuth
+        ? `确定断开「${token.name}」吗？该客户端的访问凭据会立即失效，需要重新授权才能再连接。`
+        : `确定吊销「${token.name}」（${token.token_hint}）吗？吊销后无法恢复，审计记录会保留。`,
+      confirmText: isOAuth ? '断开' : '吊销',
+    });
+    if (!confirmed) return;
+    button.disabled = true;
+    try {
+      await api(`/settings/mcp/tokens/${token.id}/revoke`, { method: 'POST' });
+      await refresh();
+      toast(isOAuth ? '已断开连接' : 'Token 已吊销', 'success');
+    } catch (error) {
+      if (!isUnauthorized(error)) toast(`吊销失败：${errorMessage(error)}`, 'error');
+      button.disabled = false;
+    }
   }
 
   function init() {
@@ -466,25 +465,32 @@ const agentsView = (() => {
       }
     });
 
-    $('#mcp-tokens-list').addEventListener('click', async (event) => {
-      const button = (event.target as Element).closest<HTMLButtonElement>('[data-revoke-token]');
+    $('#mcp-tokens-list').addEventListener('click', (event) => {
+      const button = (event.target as Element).closest<HTMLButtonElement>(
+        '[data-copy-token], [data-config-token], [data-reissue-token], [data-revoke-token]',
+      );
       if (!button || button.disabled) return;
-      const token = mcpData?.tokens.find((item) => String(item.id) === button.dataset.revokeToken);
+      const id = button.dataset.copyToken ?? button.dataset.configToken ?? button.dataset.reissueToken ?? button.dataset.revokeToken;
+      const token = mcpData?.tokens.find((item) => String(item.id) === id);
       if (!token) return;
-      const confirmed = await confirmDialog({
-        title: '吊销 Token',
-        message: `确定吊销「${token.name}」（${token.token_hint}）吗？吊销后无法恢复，审计记录会保留。`,
-        confirmText: '吊销',
-      });
-      if (!confirmed) return;
-      button.disabled = true;
-      try {
-        await api(`/settings/mcp/tokens/${token.id}/revoke`, { method: 'POST' });
-        await refresh();
-        toast('Token 已吊销', 'success');
-      } catch (error) {
-        if (!isUnauthorized(error)) toast(`吊销失败：${errorMessage(error)}`, 'error');
-        button.disabled = false;
+
+      if (button.dataset.copyToken) {
+        // Called synchronously inside the click so Safari keeps the gesture.
+        void copyLater(async () => (await revealToken(token.id)).token, 'Token').catch((error) => {
+          if (!isUnauthorized(error)) toast(`复制失败：${errorMessage(error)}`, 'error');
+        });
+      } else if (button.dataset.configToken) {
+        button.disabled = true;
+        revealToken(token.id)
+          .then((revealed) => openTokenModal(revealed))
+          .catch((error) => {
+            if (!isUnauthorized(error)) toast(`读取失败：${errorMessage(error)}`, 'error');
+          })
+          .finally(() => { button.disabled = false; });
+      } else if (button.dataset.reissueToken) {
+        void reissue(token, button);
+      } else {
+        void revoke(token, button);
       }
     });
   }
