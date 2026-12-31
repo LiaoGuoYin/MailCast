@@ -4,8 +4,15 @@ import {
   type ClientRegistrationCallbackResult,
 } from '@cloudflare/workers-oauth-provider';
 import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { requestIp } from './audit';
-import { activateOAuthGrant, findOAuthPrincipal, isAgentTokenFormat, verifyAgentToken } from './auth/agent-token';
+import {
+  activateOAuthGrant,
+  findOAuthPrincipal,
+  isAgentTokenFormat,
+  releaseOAuthGrant,
+  verifyAgentToken,
+} from './auth/agent-token';
 import type { AgentPrincipal } from './auth/principal';
 import type { AgentScope, Env } from './types';
 
@@ -23,6 +30,8 @@ export const CONSENT_PATH = '/oauth/consent';
 export const OAUTH_USER_ID = 'admin';
 
 const PRM_PATH = '/.well-known/oauth-protected-resource/mcp';
+// The library uses parts of a token as KV keys, which are limited to 512 bytes.
+const MAX_ACCESS_TOKEN_LENGTH = 256;
 const REFRESH_IDLE_SECONDS = 30 * 24 * 60 * 60;
 // Registration is public. The daily cap also protects the 1,000 KV writes per
 // day of the free plan.
@@ -39,7 +48,17 @@ export function mcpResource(requestUrl: string): string {
 
 // Built per request because the issuer is whichever origin serves this
 // instance: workers.dev or a custom domain, without extra configuration.
-export function authorizationServer(requestUrl: string, env: Env): OAuthAuthorizationServer<Env> {
+export function authorizationServer(
+  requestUrl: string,
+  env: Env,
+  onActivated?: (grant: string) => void,
+): OAuthAuthorizationServer<Env> {
+  // Easy to miss in a per-instance config, so name the cause instead of a bare 500.
+  if (!env.OAUTH_KV) {
+    throw new HTTPException(503, {
+      res: Response.json({ error: '未绑定 OAUTH_KV，OAuth 暂不可用。请补上部署配置后重新部署' }, { status: 503 }),
+    });
+  }
   return new OAuthAuthorizationServer<Env>({
     issuer: new URL(requestUrl).origin,
     resources: [mcpResource(requestUrl)],
@@ -60,6 +79,7 @@ export function authorizationServer(requestUrl: string, env: Env): OAuthAuthoriz
       if (!allowed) {
         throw new OAuthError('invalid_grant', { description: 'The grant was already used, revoked or has expired' });
       }
+      if (grantType === 'authorization_code') onActivated?.(grant);
     },
   });
 }
@@ -97,7 +117,7 @@ async function admitRegistration(
 // Accepts both kinds of MCP credential: static mc_ tokens and OAuth access tokens.
 export async function authenticateMcpRequest(request: Request, env: Env): Promise<AgentPrincipal | null> {
   const token = request.headers.get('Authorization')?.match(/^Bearer\s+(.+)$/i)?.[1].trim();
-  if (!token) return null;
+  if (!token || token.length > MAX_ACCESS_TOKEN_LENGTH) return null;
   if (isAgentTokenFormat(token)) return verifyAgentToken(env.DB, token);
 
   const access = await authorizationServer(request.url, env)
@@ -123,7 +143,22 @@ oauthRoutes.get(PRM_PATH, (c) => c.json({
   bearer_methods_supported: ['header'],
 }));
 
-for (const path of ['/.well-known/oauth-authorization-server', '/api/oauth/token', '/api/oauth/register']) {
+oauthRoutes.all('/api/oauth/token', async (c) => {
+  let activated = '';
+  let ok = false;
+  try {
+    const server = authorizationServer(c.req.url, c.env, (grant) => { activated = grant; });
+    const response = await server.fetch(c.req.raw, c.env, c.executionCtx as ExecutionContext);
+    ok = response.ok;
+    return response;
+  } finally {
+    // The library writes KV after the D1 claim. If that fails, the client got no
+    // token, so give the code back for its retry.
+    if (activated && !ok) await releaseOAuthGrant(c.env.DB, activated);
+  }
+});
+
+for (const path of ['/.well-known/oauth-authorization-server', '/api/oauth/register']) {
   oauthRoutes.all(path, (c) => authorizationServer(c.req.url, c.env).fetch(
     c.req.raw, c.env, c.executionCtx as ExecutionContext,
   ));

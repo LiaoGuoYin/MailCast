@@ -376,9 +376,7 @@ export interface CreatedAgentTokenResponse {
 // POST /settings/mcp/oauth/preview
 export interface OAuthConsentPreview {
   client: {
-    client_id: string;
     client_name: string;
-    redirect_uri: string;
     redirect_host: string;
   };
   // Every scope when the client named none; scopes_requested tells the two apart.

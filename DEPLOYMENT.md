@@ -73,7 +73,7 @@ pnpm run deploy -- -c wrangler.prod.toml
 - 配置文件必须放在仓库根目录：`main` 和 `assets` 的路径相对配置文件解析。
 - 本地配置要跟上模板的变化。模板新增的段落不会自动出现在本地配置里，漏掉时部署会成功，但功能静默失效。每次升级前与 `wrangler.toml` 对比，至少保证：
   - `assets.run_worker_first` 包含 `"/api/*"`、`"/mcp"` 和 `"/.well-known/oauth-*"`。缺少 `/mcp` 时，Agent MCP 请求会被静态资源层拦截并返回 `405`。
-  - 包含 `[[kv_namespaces]]` 的 `binding = "OAUTH_KV"`，不用写 ID，首次部署会自动创建。缺少时 ChatGPT 等 OAuth 连接器无法连接，固定 Token 不受影响。
+  - 包含 `[[kv_namespaces]]` 的 `binding = "OAUTH_KV"`，不用写 ID，首次部署会自动创建。缺少时 ChatGPT 等 OAuth 连接器无法连接，固定 Token 不受影响。如果回滚后再次部署时提示命名空间已存在，用 `wrangler kv namespace list` 查到它的 ID，写进本地配置的 `id`。
   - 包含 `[triggers]` 的 `crons = ["*/15 * * * *"]`。缺少时，定时清理、邮件保留期和自动重试都不会运行。部署输出中应出现 `schedule: */15 * * * *`。
 - 本地配置中的 bindings 和 vars 必须与线上一致。`wrangler deploy` 以配置文件为准，缺少的 binding（例如 `send_email`）会从线上 Worker 中移除。不确定线上配置时，先用 `wrangler versions view <版本 ID> --name <Worker 名>` 查看当前版本的 bindings。
 - 登录账号能访问多个 Cloudflare 账户时，在配置中写明 `account_id`，避免部署到错误的账户。
@@ -320,6 +320,7 @@ ChatGPT 等云端连接器不能填写固定 Token，改用 OAuth 2.1：服务�
 - 同一客户端重新授权会替换它之前的授权。
 - KV 最长约 60 秒后才在各地一致。因此客户端自己发起的撤销，以及兑换后再次提交授权码触发的失效，可能延迟约 60 秒。客户端自行撤销后，控制台仍显示该授权为有效，可以手动断开。
 - Access Token 有效 1 小时；Refresh Token 每次刷新都轮换，30 天不用则失效。旧 Refresh Token 在新的首次使用前仍可重试，之后会被拒绝，但不会吊销整个授权。
+- 客户端注册后 90 天没有使用会过期，需要在 ChatGPT 中删除连接器再重新添加。
 - 客户端注册接口是公开的，限制为每个 IP 每小时 10 次、整个实例每天 100 次，以免耗尽 KV 免费写入额度。达到上限只影响新连接。
 
 ### 再次复制 Token

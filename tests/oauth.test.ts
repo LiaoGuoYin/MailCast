@@ -101,6 +101,7 @@ async function expectError(res: Response, status: number, error: string) {
 const vaultKey = () => randomSecret().toString('base64');
 
 beforeEach(async () => {
+  vi.stubGlobal('scheduler', { wait: vi.fn(async () => {}) });
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   db = createSqliteD1();
   kv = new MemoryKV();
@@ -138,7 +139,7 @@ describe('discovery', () => {
   });
 
   it('marks a rejected token as invalid_token', async () => {
-    for (const token of ['garbage', 'a:b:c', `mc_${'x'.repeat(43)}`]) {
+    for (const token of ['garbage', 'a:b:c', `admin:${'x'.repeat(600)}:c`, `mc_${'x'.repeat(43)}`]) {
       const res = await mcp(token);
       expect(res.status).toBe(401);
       expect(res.headers.get('WWW-Authenticate')).toContain('error="invalid_token"');
@@ -160,6 +161,8 @@ describe('client registration', () => {
     expect(sameIp.filter((status) => status === 429)).toHaveLength(5);
     const manyIps = await statuses(Array.from({ length: 95 }, (_, i) => `198.51.100.${i}`));
     expect(manyIps.filter((status) => status === 201)).toHaveLength(90);
+    vi.useFakeTimers({ now: Date.now() + 25 * 60 * 60 * 1000, toFake: ['Date'] });
+    expect(await statuses(['192.0.2.1'])).toEqual([201]);
   });
 
   it('never fetches a URL client_id', async () => {
@@ -225,8 +228,10 @@ describe('consent', () => {
 
   it('cannot grant more than the client requested', async () => {
     const { query } = await startAuthorization({ scope: 'mail:read' });
-    const res = await admin(`${CONSENT}/approve`, { query, policy: { ...POLICY, scopes: ['mail:read', 'mail:send'] } });
+    const policy = { ...POLICY, scopes: ['mail:read', 'mail:send'], recipient_policy: 'any' };
+    const res = await admin(`${CONSENT}/approve`, { query, policy });
     expect(res.status).toBe(400);
+    expect((await res.json() as Json).error).toContain('不能超出');
   });
 
   it('returns access_denied with state and issuer on denial', async () => {
@@ -306,6 +311,30 @@ describe('authorization code', () => {
     for (const res of results.filter((r) => r.status === 200)) {
       expect((await mcp((await res.json() as Tokens).access_token)).status).toBe(401);
     }
+  });
+
+  it('can be retried when KV refuses the write, and leaves KV time between writes', async () => {
+    const auth = await startAuthorization();
+    const code = await approve(auth);
+    expect(scheduler.wait).toHaveBeenCalledWith(1100);
+    const put = vi.spyOn(kv, 'put').mockRejectedValueOnce(new Error('KV PUT failed: 429 Too Many Requests'));
+    expect((await redeem(auth, code)).ok).toBe(false);
+    expect(put).toHaveBeenCalled();
+    expect(await listTokens()).toEqual([]);
+    const retry = await redeem(auth, code);
+    expect(retry.status).toBe(200);
+    expect((await mcp((await retry.json() as Tokens).access_token)).status).toBe(200);
+  });
+
+  it('leaves the earlier connection alone until it is redeemed, and is cleaned up if it never is', async () => {
+    const { clientId, tokens } = await connect();
+    await approve(await startAuthorization({}, clientId));
+    expect((await mcp(tokens.access_token)).status).toBe(200);
+    const pending = () => db.prepare("SELECT COUNT(*) AS n FROM agent_tokens WHERE token_hash GLOB 'oauth-pending:*'").first('n');
+    expect(await pending()).toBe(1);
+    vi.useFakeTimers({ now: Date.now() + 2 * 60 * 60 * 1000, toFake: ['Date'] });
+    await approve(await startAuthorization());
+    expect(await pending()).toBe(1);
   });
 
   it('replaces the client’s earlier grant, but no other client’s', async () => {
@@ -420,6 +449,9 @@ describe('static Agent Tokens', () => {
     delete (env as Partial<Env>).OAUTH_KV;
     expect((await mcp(token)).status).toBe(200);
     expect(await listTokens()).toHaveLength(2);
+    const other = await mcp('garbage');
+    expect(other.status).toBe(503);
+    expect((await other.json() as Json).error).toContain('OAUTH_KV');
   });
 
   it('can be copied again, which is audited, while D1 never holds the plaintext', async () => {

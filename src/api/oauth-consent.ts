@@ -23,6 +23,8 @@ type ConsentBindings = {
     requestedScopes: AgentScope[];
   };
 };
+const KV_KEY_WRITE_INTERVAL_MS = 1100;
+
 export const oauthConsentRoutes = new Hono<ConsentBindings>();
 
 // Every action re-validates the original authorization query, so the page
@@ -49,8 +51,7 @@ oauthConsentRoutes.use('*', async (c, next) => {
     c.set('request', request);
     c.set('requestedScopes', requestedScopes);
     c.set('client', client);
-    // Native-app schemes such as com.example.app:/callback have no host.
-    c.set('redirectHost', new URL(request.redirectUri).host || request.redirectUri);
+    c.set('redirectHost', new URL(request.redirectUri).host);
   } catch (error) {
     if (!(error instanceof AuthorizationError)) throw error;
     // Shown in the console, never redirected: the request is not trusted yet.
@@ -63,11 +64,9 @@ oauthConsentRoutes.post('/preview', async (c) => {
   const request = c.get('request');
   return c.json({
     client: {
-      client_id: request.clientId,
       client_name: c.get('client').clientName ?? '',
       // Names are self-reported. The redirect host is where the code really goes.
       redirect_host: c.get('redirectHost'),
-      redirect_uri: request.redirectUri,
     },
     requested_scopes: c.get('requestedScopes'),
     scopes_requested: request.scope.length > 0,
@@ -88,8 +87,17 @@ oauthConsentRoutes.post('/approve', async (c) => {
 
   const grant = await createPendingOAuthGrant(c.env.DB, policy, request.clientId);
   const { redirectTo } = await authorizationServer(c.req.url, c.env).getOAuthApi(c.env).completeAuthorization({
-    request, userId: OAUTH_USER_ID, scope: policy.scopes, metadata: null, props: { grant },
+    request,
+    userId: OAUTH_USER_ID,
+    scope: policy.scopes,
+    metadata: null,
+    props: { grant },
+    // D1 replaces the client's earlier grant, and only once this one is redeemed.
+    revokeExistingGrants: false,
   });
+  // KV accepts one write per second for a key, and redeeming the code writes the
+  // same key again. A client may do that right after the redirect.
+  await scheduler.wait(KV_KEY_WRITE_INTERVAL_MS);
   await safeRecordAuditLog(c.env.DB, {
     category: 'auth',
     action: 'auth.oauth.approve',

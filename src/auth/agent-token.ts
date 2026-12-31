@@ -368,6 +368,12 @@ export async function activateOAuthGrant(db: D1Database, grantKey: string, clien
   return Number(activated.meta.changes ?? 0) > 0;
 }
 
+/** Undoes an activation whose token response failed, unless a replay revoked it meanwhile. */
+export async function releaseOAuthGrant(db: D1Database, grantKey: string): Promise<void> {
+  await db.prepare('UPDATE agent_tokens SET token_hash = ? WHERE token_hash = ? AND revoked_at IS NULL')
+    .bind(oauthPendingHash(grantKey), oauthActiveHash(grantKey)).run();
+}
+
 export function findOAuthPrincipal(db: D1Database, grantKey: string): Promise<AgentPrincipal | null> {
   return findActivePrincipal(db, oauthActiveHash(grantKey));
 }

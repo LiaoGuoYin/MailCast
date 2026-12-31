@@ -102,7 +102,7 @@ beforeEach(() => {
   document.body.innerHTML = BODY;
   writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-  // Exercise the writeText path; ClipboardItem is covered by browsers.
+  // Most tests take the writeText path; one covers ClipboardItem, which Safari needs.
   vi.stubGlobal('ClipboardItem', undefined);
 });
 
@@ -147,6 +147,24 @@ describe('agent token list', () => {
     expect(postPaths(fetchMock)).toEqual(['/api/settings/mcp/tokens/1/reveal']);
   });
 
+  it('starts the clipboard write inside the click, before the token arrives (Safari)', async () => {
+    let respond = (_: Response) => {};
+    await bootAgents(() => new Promise((resolve) => { respond = resolve; }));
+    let copied: Promise<string> | undefined;
+    vi.stubGlobal('ClipboardItem', class { constructor(readonly data: Record<string, Promise<string>>) {} });
+    const write = vi.fn(async ([item]: { data: Record<string, Promise<string>> }[]) => {
+      copied = item.data['text/plain'];
+      await copied;
+    });
+    Object.defineProperty(navigator, 'clipboard', { value: { write, writeText }, configurable: true });
+    row('Claude Code').querySelector<HTMLButtonElement>('[data-copy-token]')!.click();
+    expect(write).toHaveBeenCalledTimes(1);
+    respond(await json({ token: FAKE_TOKEN, item: TOKENS[0] }));
+    expect(await copied).toBe(FAKE_TOKEN);
+    await vi.waitFor(() => expect(document.querySelector('#toast-root .toast-success')).not.toBeNull());
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
   it('reports a failed copy instead of claiming success', async () => {
     await bootAgents((path) => (
       path === '/api/settings/mcp/tokens/1/reveal'
@@ -188,9 +206,7 @@ describe('OAuth consent page', () => {
   const QUERY = 'client_id=client-1&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fcb&response_type=code&state=s1';
   const PREVIEW = {
     client: {
-      client_id: 'client-1',
       client_name: 'ChatGPT',
-      redirect_uri: 'https://chatgpt.com/cb',
       redirect_host: 'chatgpt.com',
     },
     requested_scopes: ['mail:read'],
@@ -221,6 +237,14 @@ describe('OAuth consent page', () => {
     const send = modal.querySelector<HTMLInputElement>('#mcp-scope-send');
     expect(send?.disabled).toBe(true);
     expect(modal.querySelector<HTMLInputElement>('#mcp-scope-read')?.disabled).toBe(false);
+  });
+
+  it('escapes the client name, which anyone can register', async () => {
+    const client = { client_name: '<img src=x onerror=alert(1)>"><b>x</b>', redirect_host: 'chatgpt.com' };
+    await bootConsent((path) => (path.endsWith('/preview') ? json({ ...PREVIEW, client }) : json({}, 500)));
+    expect(topModal().querySelector('img, b')).toBeNull();
+    expect(topModal().querySelector('.mcp-consent-client strong')?.textContent).toBe(client.client_name);
+    expect(topModal().querySelector<HTMLInputElement>('#mcp-token-name')?.value).toBe(client.client_name.slice(0, 60));
   });
 
   it('says so when the client requested no scope', async () => {
