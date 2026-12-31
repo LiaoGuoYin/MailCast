@@ -1,5 +1,5 @@
 import type { AgentScope } from '../types';
-import { isClientError, resolveClient, type OAuthClient } from './clients';
+import { isClientError, matchRegisteredRedirectUri, resolveClient, type OAuthClient } from './clients';
 import { OAUTH_SCOPES, issuerFor, normalizeResource, resourceFor } from './config';
 import { isPkceChallenge } from './crypto';
 
@@ -10,7 +10,8 @@ export interface AuthorizationRequest {
   codeChallenge: string;
   resource: string;
   // Scopes the client asked for, restricted to the ones this server knows.
-  // Empty means the client did not ask, and the administrator picks.
+  // Empty means the client asked for none of them (or sent no scope at all),
+  // and the administrator picks.
   requestedScopes: AgentScope[];
 }
 
@@ -40,7 +41,7 @@ export async function validateAuthorizationRequest(
   }
 
   const clientId = params.get('client_id') ?? '';
-  const client = await resolveClient(db, clientId, requestUrl);
+  const client = await resolveClient(db, clientId);
   if (isClientError(client)) {
     return { ok: false, error: client.error, description: `无法识别客户端：${client.description}` };
   }
@@ -48,8 +49,7 @@ export async function validateAuthorizationRequest(
   const rawRedirect = params.get('redirect_uri');
   let redirectUri: string;
   if (rawRedirect) {
-    // Exact string match, as OAuth 2.1 requires; no prefix or wildcard matching.
-    if (!client.redirectUris.includes(rawRedirect)) {
+    if (!matchRegisteredRedirectUri(client.redirectUris, rawRedirect)) {
       return { ok: false, error: 'invalid_request', description: 'redirect_uri 未在客户端注册信息中' };
     }
     redirectUri = rawRedirect;

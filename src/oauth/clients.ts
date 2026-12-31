@@ -1,10 +1,11 @@
 import { randomCredential, sha256Base64Url, timingSafeEqual } from './crypto';
 
-// Two ways a client can identify itself, both from the MCP authorization spec:
-// - Client ID Metadata Documents: client_id is an https URL whose JSON lists
-//   the client's redirect URIs. ChatGPT uses https://chatgpt.com/oauth/client.json.
-//   Nothing is stored; the document is the registration.
-// - Dynamic Client Registration (RFC 7591) for clients without a metadata URL.
+// Clients identify themselves through Dynamic Client Registration (RFC 7591).
+// ChatGPT registers once per MCP connection and reuses that client for every
+// later authorization and refresh, so a client with an active grant must stay
+// valid. Client ID Metadata Documents are deliberately not advertised:
+// fetching ChatGPT's document from a Worker is refused by its CDN (Workers
+// send a CF-Worker header), so advertising support would break ChatGPT.
 // Registration grants nothing by itself: every authorization still needs the
 // administrator's explicit consent in the console.
 
@@ -17,9 +18,6 @@ export interface OAuthClient {
   redirectUris: string[];
   authMethod: ClientAuthMethod;
   secretHash: string;
-  // 'metadata' clients are identified by a URL on a domain the client controls;
-  // 'registered' clients chose their own name, so the consent screen says so.
-  source: 'metadata' | 'registered';
 }
 
 export type ClientError = { error: string; description: string };
@@ -27,15 +25,15 @@ export type ClientError = { error: string; description: string };
 const MAX_REDIRECT_URIS = 10;
 const MAX_URI_LENGTH = 512;
 const MAX_NAME_LENGTH = 120;
-const MAX_REGISTERED_CLIENTS = 500;
+// Above this, registering evicts the least recently used client that holds
+// no active grant, so junk registrations cannot lock out a real client.
+export const MAX_REGISTERED_CLIENTS = 2000;
 const REGISTER_WINDOW_MS = 60 * 60 * 1000;
-const MAX_REGISTRATIONS_PER_IP = 20;
-const METADATA_TIMEOUT_MS = 5000;
-const METADATA_MAX_BYTES = 16 * 1024;
-const METADATA_CACHE_MS = 10 * 60 * 1000;
+export const MAX_REGISTRATIONS_PER_NETWORK = 20;
 const CLIENT_ID_PREFIX = 'mcc_';
 const CLIENT_SECRET_PREFIX = 'mcs_';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
+const SUPPORTED_AUTH_METHODS: readonly ClientAuthMethod[] = ['none', 'client_secret_post', 'client_secret_basic'];
 
 interface ClientRow {
   client_id: string;
@@ -44,10 +42,6 @@ interface ClientRow {
   client_uri: string;
   redirect_uris: string;
   token_endpoint_auth_method: ClientAuthMethod;
-}
-
-export function isMetadataClientId(clientId: string): boolean {
-  return clientId.startsWith('https://');
 }
 
 // OAuth 2.1 §2.3.1 / RFC 8252 §7.3: https anywhere, plain http only on the
@@ -63,30 +57,55 @@ export function validateRedirectUri(raw: unknown): string | null {
   if (url.hash || raw.includes('#')) return null;
   if (url.username || url.password) return null;
   if (url.protocol === 'https:') return raw;
-  if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname === '::1' ? '[::1]' : url.hostname)) return raw;
+  if (isLoopbackUrl(url)) return raw;
   return null;
 }
 
-// ---- Dynamic Client Registration ----
+function isLoopbackUrl(url: URL): boolean {
+  return url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname === '::1' ? '[::1]' : url.hostname);
+}
 
-const registrationsByIp = new Map<string, number[]>();
-
-function allowRegistration(ip: string, now: number): boolean {
-  const key = ip || '__local__';
-  const recent = (registrationsByIp.get(key) ?? []).filter((t) => t > now - REGISTER_WINDOW_MS);
-  if (recent.length >= MAX_REGISTRATIONS_PER_IP) {
-    registrationsByIp.set(key, recent);
+// OAuth 2.1 §2.3.1 / RFC 8252 §7.3: native apps listen on an ephemeral
+// loopback port, so for a registered http loopback URI the port is ignored
+// and everything else must match exactly. Any other URI needs an exact
+// string match; no prefix or wildcard matching.
+export function matchRegisteredRedirectUri(registered: readonly string[], requested: string): boolean {
+  if (registered.includes(requested)) return true;
+  let target: URL;
+  try {
+    target = new URL(requested);
+  } catch {
     return false;
   }
-  recent.push(now);
-  registrationsByIp.set(key, recent);
-  if (registrationsByIp.size > 1000) registrationsByIp.clear();
-  return true;
+  if (!isLoopbackUrl(target) || validateRedirectUri(requested) === null) return false;
+  return registered.some((entry) => {
+    let candidate: URL;
+    try {
+      candidate = new URL(entry);
+    } catch {
+      return false;
+    }
+    return isLoopbackUrl(candidate)
+      && candidate.hostname === target.hostname
+      && candidate.pathname === target.pathname
+      && candidate.search === target.search;
+  });
 }
 
-export function resetRegistrationRateLimit(): void {
-  registrationsByIp.clear();
+// The rate-limit key: an IPv4 address, or the /64 of an IPv6 address, since
+// one IPv6 client can usually rotate through its whole /64.
+export function networkBucket(ip: string): string {
+  const value = ip.trim().toLowerCase();
+  if (!value.includes(':')) return value.slice(0, 64);
+  const [head, tail = ''] = value.split('::');
+  const headParts = head ? head.split(':') : [];
+  const tailParts = value.includes('::') && tail ? tail.split(':') : [];
+  const missing = Math.max(0, 8 - headParts.length - tailParts.length);
+  const groups = value.includes('::') ? [...headParts, ...Array(missing).fill('0'), ...tailParts] : headParts;
+  return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '') || '0').join(':')}::/64`;
 }
+
+// ---- Dynamic Client Registration ----
 
 export async function registerClient(
   db: D1Database,
@@ -118,28 +137,53 @@ export async function registerClient(
     if (!redirectUris.includes(valid)) redirectUris.push(valid);
   }
 
-  const authMethod = meta.token_endpoint_auth_method === undefined ? 'none' : meta.token_endpoint_auth_method;
-  if (authMethod !== 'none' && authMethod !== 'client_secret_post' && authMethod !== 'client_secret_basic') {
-    return { ok: false, status: 400, error: { error: 'invalid_client_metadata', description: 'Unsupported token_endpoint_auth_method' } };
+  // RFC 7591 §3.2.1 lets the server replace requested metadata with what it
+  // actually supports, and clients must use the values it returns. Rejecting
+  // anything unfamiliar would break clients that list extra grants or prefer
+  // private_key_jwt, so only a request that cannot work at all is refused.
+  const requestedAuth = meta.token_endpoint_auth_method;
+  if (requestedAuth !== undefined && typeof requestedAuth !== 'string') {
+    return { ok: false, status: 400, error: { error: 'invalid_client_metadata', description: 'token_endpoint_auth_method must be a string' } };
   }
-  const grantTypes = meta.grant_types === undefined ? ['authorization_code', 'refresh_token'] : meta.grant_types;
-  if (!Array.isArray(grantTypes) || grantTypes.some((g) => g !== 'authorization_code' && g !== 'refresh_token')) {
-    return { ok: false, status: 400, error: { error: 'invalid_client_metadata', description: 'Only authorization_code and refresh_token grants are supported' } };
+  const authMethod: ClientAuthMethod = SUPPORTED_AUTH_METHODS.includes(requestedAuth as ClientAuthMethod)
+    ? requestedAuth as ClientAuthMethod
+    // Unsupported methods (private_key_jwt, tls_client_auth, …) become a
+    // public client, protected by PKCE and the registered redirect URIs.
+    : 'none';
+  if (meta.grant_types !== undefined
+    && (!Array.isArray(meta.grant_types) || !meta.grant_types.includes('authorization_code'))) {
+    return { ok: false, status: 400, error: { error: 'invalid_client_metadata', description: 'grant_types must include authorization_code' } };
   }
-  const responseTypes = meta.response_types === undefined ? ['code'] : meta.response_types;
-  if (!Array.isArray(responseTypes) || responseTypes.some((r) => r !== 'code')) {
-    return { ok: false, status: 400, error: { error: 'invalid_client_metadata', description: 'Only the code response type is supported' } };
+  if (meta.response_types !== undefined
+    && (!Array.isArray(meta.response_types) || !meta.response_types.includes('code'))) {
+    return { ok: false, status: 400, error: { error: 'invalid_client_metadata', description: 'response_types must include code' } };
   }
   const clientName = typeof meta.client_name === 'string' ? meta.client_name.trim().slice(0, MAX_NAME_LENGTH) : '';
   const clientUri = typeof meta.client_uri === 'string' && validateRedirectUri(meta.client_uri) ? meta.client_uri : '';
 
-  if (!allowRegistration(ipAddress, now.getTime())) {
+  // Counted in D1 rather than per isolate, so the limit holds however many
+  // Worker instances serve the requests.
+  const bucket = networkBucket(ipAddress);
+  const windowStart = new Date(now.getTime() - REGISTER_WINDOW_MS).toISOString();
+  const recent = await db.prepare(`
+    SELECT COUNT(*) AS count FROM oauth_clients WHERE created_ip_bucket = ? AND created_at > ?
+  `).bind(bucket, windowStart).first<{ count: number }>();
+  if ((recent?.count ?? 0) >= MAX_REGISTRATIONS_PER_NETWORK) {
     return { ok: false, status: 429, error: { error: 'slow_down', description: 'Too many client registrations, try again later' } };
   }
-  const count = await db.prepare('SELECT COUNT(*) AS count FROM oauth_clients').first<{ count: number }>();
-  if ((count?.count ?? 0) >= MAX_REGISTERED_CLIENTS) {
-    // Unused registrations are pruned daily by the cron job.
-    return { ok: false, status: 503, error: { error: 'temporarily_unavailable', description: 'Client registration limit reached' } };
+  const total = await db.prepare('SELECT COUNT(*) AS count FROM oauth_clients').first<{ count: number }>();
+  if ((total?.count ?? 0) >= MAX_REGISTERED_CLIENTS) {
+    const evicted = await db.prepare(`
+      DELETE FROM oauth_clients WHERE client_id IN (
+        SELECT c.client_id FROM oauth_clients c
+        WHERE NOT EXISTS (${activeGrantForClientSql('c.client_id')})
+        ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
+        LIMIT ?
+      )
+    `).bind((total?.count ?? 0) - MAX_REGISTERED_CLIENTS + 1).run();
+    if (Number(evicted.meta.changes ?? 0) === 0) {
+      return { ok: false, status: 503, error: { error: 'temporarily_unavailable', description: 'Client registration limit reached' } };
+    }
   }
 
   const clientId = randomCredential(CLIENT_ID_PREFIX);
@@ -150,7 +194,7 @@ export async function registerClient(
   await db.prepare(`
     INSERT INTO oauth_clients
       (client_id, client_secret_hash, client_name, client_uri, redirect_uris,
-       token_endpoint_auth_method, created_ip, created_at, last_used_at)
+       token_endpoint_auth_method, created_ip_bucket, created_at, last_used_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
   `).bind(
     clientId,
@@ -159,7 +203,7 @@ export async function registerClient(
     clientUri,
     JSON.stringify(redirectUris),
     authMethod,
-    ipAddress.slice(0, 64),
+    bucket,
     now.toISOString(),
   ).run();
 
@@ -168,6 +212,7 @@ export async function registerClient(
     response: {
       client_id: clientId,
       client_id_issued_at: issuedAt,
+      // 0 = never expires: the client stays valid while a grant uses it.
       ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}),
       client_name: clientName,
       ...(clientUri ? { client_uri: clientUri } : {}),
@@ -179,105 +224,14 @@ export async function registerClient(
   };
 }
 
-// ---- Client ID Metadata Documents ----
-
-const metadataCache = new Map<string, { client: OAuthClient; expiresAt: number }>();
-
-export function clearClientMetadataCache(): void {
-  metadataCache.clear();
-}
-
-function metadataUrlProblem(clientId: string, selfHost: string): string | null {
-  if (clientId.length > MAX_URI_LENGTH) return 'client_id URL is too long';
-  let url: URL;
-  try {
-    url = new URL(clientId);
-  } catch {
-    return 'client_id is not a valid URL';
-  }
-  if (url.protocol !== 'https:') return 'client_id URL must use https';
-  if (url.hash || url.username || url.password) return 'client_id URL must not contain a fragment or credentials';
-  if (url.pathname === '/' || !url.pathname) return 'client_id URL must contain a path';
-  // Workers cannot reach private networks, but refusing IP literals, local
-  // names and non-default ports keeps the fetch to public, named HTTPS hosts.
-  const host = url.hostname;
-  if (url.port) return 'client_id URL must use the default https port';
-  if (/^[\d.]+$/.test(host) || host.includes(':') || host.startsWith('[')) return 'client_id URL must use a domain name';
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || !host.includes('.')) {
-    return 'client_id URL must use a public domain';
-  }
-  if (host === selfHost) return 'client_id URL must not point at this server';
-  return null;
-}
-
-async function fetchClientMetadata(clientId: string, selfHost: string): Promise<OAuthClient | ClientError> {
-  const problem = metadataUrlProblem(clientId, selfHost);
-  if (problem) return { error: 'invalid_client', description: problem };
-
-  const cached = metadataCache.get(clientId);
-  if (cached && cached.expiresAt > Date.now()) return cached.client;
-
-  let text: string;
-  try {
-    const response = await fetch(clientId, {
-      headers: { Accept: 'application/json' },
-      redirect: 'manual',
-      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
-    });
-    if (response.status !== 200) {
-      return { error: 'invalid_client', description: `Client metadata document returned HTTP ${response.status}` };
-    }
-    const declaredLength = Number(response.headers.get('Content-Length') ?? '0');
-    if (declaredLength > METADATA_MAX_BYTES) {
-      return { error: 'invalid_client', description: 'Client metadata document is too large' };
-    }
-    text = await response.text();
-  } catch {
-    return { error: 'invalid_client', description: 'Client metadata document could not be fetched' };
-  }
-  if (text.length > METADATA_MAX_BYTES) {
-    return { error: 'invalid_client', description: 'Client metadata document is too large' };
-  }
-
-  let doc: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
-    doc = parsed as Record<string, unknown>;
-  } catch {
-    return { error: 'invalid_client', description: 'Client metadata document is not a JSON object' };
-  }
-  // The document must name itself, or anyone hosting a copy could claim the identity.
-  if (doc.client_id !== clientId) {
-    return { error: 'invalid_client', description: 'Client metadata client_id does not match its URL' };
-  }
-  if (!Array.isArray(doc.redirect_uris) || doc.redirect_uris.length === 0) {
-    return { error: 'invalid_client', description: 'Client metadata has no redirect_uris' };
-  }
-  const redirectUris = doc.redirect_uris
-    .slice(0, MAX_REDIRECT_URIS * 2)
-    .map(validateRedirectUri)
-    .filter((uri): uri is string => uri !== null);
-  if (redirectUris.length === 0) {
-    return { error: 'invalid_client', description: 'Client metadata has no usable redirect_uris' };
-  }
-
-  const client: OAuthClient = {
-    clientId,
-    clientName: typeof doc.client_name === 'string' ? doc.client_name.trim().slice(0, MAX_NAME_LENGTH) : '',
-    clientUri: typeof doc.client_uri === 'string' && validateRedirectUri(doc.client_uri) ? doc.client_uri : '',
-    redirectUris,
-    // Metadata-document clients cannot hold a shared secret with us, so they
-    // are public clients protected by PKCE and the exact redirect_uri match.
-    // A client that also supports private_key_jwt (ChatGPT) falls back to
-    // 'none' because this server does not advertise private_key_jwt.
-    authMethod: 'none',
-    secretHash: '',
-    source: 'metadata',
-  };
-  if (metadataCache.size > 100) metadataCache.clear();
-  metadataCache.set(clientId, { client, expiresAt: Date.now() + METADATA_CACHE_MS });
-  return client;
+// A subquery correlated on `clientIdColumn`: a row exists while some
+// unrevoked OAuth grant was issued to that client. Such a client is never
+// evicted or pruned, because its connection would fail with invalid_client
+// on the next refresh.
+export function activeGrantForClientSql(clientIdColumn: string): string {
+  return `
+    SELECT 1 FROM agent_tokens a
+    WHERE a.kind = 'oauth' AND a.oauth_client_id = ${clientIdColumn} AND a.revoked_at IS NULL`;
 }
 
 // ---- Lookup and authentication ----
@@ -285,12 +239,8 @@ async function fetchClientMetadata(clientId: string, selfHost: string): Promise<
 export async function resolveClient(
   db: D1Database,
   clientId: string,
-  requestUrl: string,
 ): Promise<OAuthClient | ClientError> {
   if (!clientId) return { error: 'invalid_request', description: 'client_id is required' };
-  if (isMetadataClientId(clientId)) {
-    return fetchClientMetadata(clientId, new URL(requestUrl).hostname);
-  }
   if (!clientId.startsWith(CLIENT_ID_PREFIX) || clientId.length > 80) {
     return { error: 'invalid_client', description: 'Unknown client_id' };
   }
@@ -314,7 +264,6 @@ export async function resolveClient(
     redirectUris,
     authMethod: row.token_endpoint_auth_method,
     secretHash: row.client_secret_hash,
-    source: 'registered',
   };
 }
 
@@ -358,24 +307,9 @@ export function presentedClientCredentials(
 export async function authenticateClient(
   db: D1Database,
   presented: PresentedClientCredentials,
-  requestUrl: string,
 ): Promise<OAuthClient | ClientError> {
   if (!presented.clientId) return { error: 'invalid_client', description: 'client_id is required' };
-  // Metadata-document clients are public: the token endpoint only needs to
-  // know their id, which the stored code or refresh token is bound to. Their
-  // document is not re-fetched here.
-  if (isMetadataClientId(presented.clientId)) {
-    return {
-      clientId: presented.clientId,
-      clientName: '',
-      clientUri: '',
-      redirectUris: [],
-      authMethod: 'none',
-      secretHash: '',
-      source: 'metadata',
-    };
-  }
-  const client = await resolveClient(db, presented.clientId, requestUrl);
+  const client = await resolveClient(db, presented.clientId);
   if (isClientError(client)) return { error: 'invalid_client', description: client.description };
   if (client.authMethod === 'none') return client;
   if (!presented.clientSecret || !client.secretHash) {
@@ -389,7 +323,6 @@ export async function authenticateClient(
 }
 
 export async function touchClient(db: D1Database, clientId: string, nowIso: string): Promise<void> {
-  if (isMetadataClientId(clientId)) return;
   await db.prepare('UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?').bind(nowIso, clientId).run();
 }
 

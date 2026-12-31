@@ -6,6 +6,7 @@ import {
   validateAuthorizationRequest,
   type AuthorizationRequest,
 } from '../oauth/authorize';
+import { touchClient } from '../oauth/clients';
 import { OAUTH_SCOPES } from '../oauth/config';
 import { issueAuthorizationCode } from '../oauth/tokens';
 import { getMcpSettings } from '../settings';
@@ -23,16 +24,15 @@ async function readRequest(c: Context<{ Bindings: Env }>) {
   return { body, validation };
 }
 
+// Every client is self-registered, so its name is unverified; the redirect
+// host is the one fact the console can show that the client cannot fake,
+// since the code is only ever delivered there.
 function describeClient(request: AuthorizationRequest) {
   const { client } = request;
   return {
     client_id: client.clientId,
-    // For metadata-document clients the host of the client_id URL is the
-    // verified identity; the display name is whatever that host published.
-    client_host: client.source === 'metadata' ? new URL(client.clientId).host : '',
     client_name: client.clientName,
     client_uri: client.clientUri,
-    source: client.source,
     redirect_uri: request.redirectUri,
     redirect_host: new URL(request.redirectUri).host,
   };
@@ -43,13 +43,23 @@ oauthConsentRoutes.post('/preview', async (c) => {
   if (!validation.ok) {
     return c.json({ error: validation.description, code: validation.error }, 400);
   }
-  const settings = await getMcpSettings(c.env.DB);
+  const { request } = validation;
+  const [settings, existing] = await Promise.all([
+    getMcpSettings(c.env.DB),
+    c.env.DB.prepare(`
+      SELECT COUNT(*) AS count FROM agent_tokens
+      WHERE kind = 'oauth' AND oauth_client_id = ? AND revoked_at IS NULL
+    `).bind(request.client.clientId).first<{ count: number }>(),
+  ]);
   return c.json({
-    client: describeClient(validation.request),
-    requested_scopes: validation.request.requestedScopes.length > 0
-      ? validation.request.requestedScopes
+    client: describeClient(request),
+    requested_scopes: request.requestedScopes.length > 0
+      ? request.requestedScopes
       : [...OAUTH_SCOPES],
-    resource: validation.request.resource,
+    scopes_requested: request.requestedScopes.length > 0,
+    // Approving replaces these when the client exchanges its new code.
+    existing_grants: existing?.count ?? 0,
+    resource: request.resource,
     mcp_enabled: settings.enabled,
   });
 });
@@ -70,6 +80,8 @@ oauthConsentRoutes.post('/approve', async (c) => {
   }
 
   const code = await issueAuthorizationCode(c.env.DB, request, parsed.data);
+  // An approved client is in use: keep it out of the idle-client pruning.
+  await touchClient(c.env.DB, request.client.clientId, new Date().toISOString());
   await safeRecordAuditLog(c.env.DB, {
     category: 'auth',
     action: 'auth.oauth.approve',

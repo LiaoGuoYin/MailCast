@@ -5,6 +5,8 @@ export interface Env extends WorkerBindings {
   EMAIL_FROM_ADDRESS?: string;
   /** Optional emergency forward target if D1 storage completely fails on inbound reception. */
   FALLBACK_EMAIL_ADDRESS?: string;
+  /** Optional Secret: 32+ random bytes (base64 or hex) that seal copyable Agent Tokens. Unset disables copying. */
+  TOKEN_VAULT_KEY?: string;
 }
 
 export type AiProvider = 'none' | 'workers-ai' | 'openai';
@@ -157,7 +159,7 @@ export type SentEmailStatus = 'success' | 'failed';
 export type AgentScope = 'mail:read' | 'mail:send';
 export type AgentRecipientPolicy = 'allowlist' | 'any';
 export type AgentTokenKind = 'static' | 'oauth';
-export type AgentTokenCopyState = 'available' | 'legacy' | 'key_changed' | 'oauth';
+export type AgentTokenCopyState = 'available' | 'legacy' | 'key_changed' | 'vault_disabled' | 'oauth';
 
 export interface AgentTokenRow {
   id: number;
@@ -182,6 +184,8 @@ export interface AgentTokenRow {
   last_used_ip: string;
   created_at: string;
   updated_at: string;
+  // Computed by listAgentTokens only: 1 while an OAuth grant still has a usable refresh token.
+  oauth_live?: number;
 }
 
 export interface AgentTokenSummary {
@@ -190,12 +194,16 @@ export interface AgentTokenSummary {
   kind: AgentTokenKind;
   token_hint: string;
   // Whether the console can copy this token again: `available` (sealed under
-  // the current key), `legacy` (created before sealing, hash only),
-  // `key_changed` (sealed under a previous ADMIN_PASSWORD), or `oauth` (the
-  // client holds the credentials).
+  // the current TOKEN_VAULT_KEY), `legacy` (hash only: created before 0007 or
+  // while the vault was disabled), `key_changed` (sealed under a previous
+  // TOKEN_VAULT_KEY), `vault_disabled` (no usable TOKEN_VAULT_KEY now), or
+  // `oauth` (the client holds the credentials).
   copy_state: AgentTokenCopyState;
   oauth_client_name: string;
   oauth_redirect_host: string;
+  // OAuth grants only: false once no usable refresh token is left, so the
+  // client must reconnect even though the grant is still active.
+  oauth_connected: boolean;
   scopes: AgentScope[];
   prefixes: string[];
   allow_plus_tags: boolean;

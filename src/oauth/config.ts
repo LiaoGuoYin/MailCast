@@ -71,8 +71,9 @@ export function authorizationServerMetadata(requestUrl: string) {
     // RFC 9207: every authorization response, errors included, carries `iss`.
     // ChatGPT then uses its stable callback URL.
     authorization_response_iss_parameter_supported: true,
-    // MCP 2025-11-25 / draft-ietf-oauth-client-id-metadata-document.
-    client_id_metadata_document_supported: true,
+    // client_id_metadata_document_supported is deliberately absent: ChatGPT
+    // prefers CIMD when advertised, and its metadata document cannot be
+    // fetched from a Worker, so it must fall back to registration_endpoint.
     service_documentation: 'https://github.com/LiaoGuoYin/MailCast',
   };
 }

@@ -22,12 +22,10 @@ function leaveConsentPage() {
 
 function clientSummary(preview: OAuthConsentPreview): string {
   const { client } = preview;
-  const name = client.client_name || client.client_host || '未命名客户端';
-  // A metadata-document client is identified by the domain hosting its
-  // client_id URL; a registered client chose its own name, so say so.
-  const identity = client.source === 'metadata'
-    ? `<span class="mcp-tag">已验证域名 ${escapeHtml(client.client_host)}</span>`
-    : '<span class="mcp-tag is-warn">自行注册，名称未经验证</span>';
+  const name = client.client_name || '未命名客户端';
+  // Every client registers itself (DCR), so its name is a claim, not an
+  // identity; the redirect host below is the part the server enforces.
+  const identity = '<span class="mcp-tag is-warn">自行注册，名称未经验证</span>';
   return `
     <div class="mcp-consent-client">
       <span class="mcp-consent-icon">${ICONS.shield}</span>
@@ -40,7 +38,9 @@ function clientSummary(preview: OAuthConsentPreview): string {
       <dt>授权后跳转到</dt>
       <dd><code>${escapeHtml(client.redirect_host)}</code></dd>
       <dt>请求的权限</dt>
-      <dd>${preview.requested_scopes.map((s) => escapeHtml(SCOPE_LABELS[s] ?? s)).join('、')}</dd>
+      <dd>${preview.scopes_requested
+        ? preview.requested_scopes.map((s) => escapeHtml(SCOPE_LABELS[s] ?? s)).join('、')
+        : '未指定，由你在下方选择'}</dd>
       <dt>访问的资源</dt>
       <dd><code>${escapeHtml(preview.resource)}</code></dd>
     </dl>`;
@@ -96,7 +96,7 @@ export async function openOAuthConsentIfRequested(): Promise<void> {
     return;
   }
 
-  const clientName = preview.client.client_name || preview.client.client_host || 'OAuth 客户端';
+  const clientName = preview.client.client_name || 'OAuth 客户端';
   const overlay = openModal(`
     <form id="mcp-oauth-consent-form" novalidate>
       <div class="modal-header">
@@ -104,10 +104,11 @@ export async function openOAuthConsentIfRequested(): Promise<void> {
           <h3 class="modal-title">授权访问 MailCast</h3>
           <p class="modal-subtitle">确认后，该应用可以在下面的范围内通过 MCP 访问邮件。</p>
         </div>
-        <button type="button" class="icon-btn" data-act="dismiss" title="关闭" aria-label="关闭">${ICONS.close}</button>
       </div>
       <div class="modal-body mcp-modal-body">
         ${clientSummary(preview)}
+        ${preview.existing_grants > 0 ? `<p class="mcp-notice is-risk">${ICONS.alert}<span>该客户端已有 ${preview.existing_grants} 个授权，确认后会被这次授权替换，旧的访问凭据立即失效。</span></p>` : ''}
+        ${preview.scopes_requested ? '' : `<p class="mcp-notice">${ICONS.alert}<span>客户端没有请求具体的 MailCast 权限，请自行确认要授予的范围。</span></p>`}
         ${preview.mcp_enabled ? '' : `<p class="mcp-notice is-risk">${ICONS.alert}<span>MCP 服务当前已停用。授权会保存，但在「Agent 接入」里重新启用前无法连接。</span></p>`}
         <p class="mcp-notice">${ICONS.alert}<span>只授权你主动发起的连接。如果你没有在这个应用里点过「连接」，请拒绝。</span></p>
         ${policyFieldsHtml({
@@ -121,7 +122,9 @@ export async function openOAuthConsentIfRequested(): Promise<void> {
         <button type="submit" class="btn btn-primary">授权</button>
       </div>
     </form>
-  `, { wide: true });
+  `, { wide: true, dismissible: false });
+  // Esc or a stray backdrop click must not silently abandon the request:
+  // the only ways out are an explicit 拒绝 or 授权.
 
   const policy = bindPolicyFields(overlay);
   const form = $<HTMLFormElement>('#mcp-oauth-consent-form', overlay);
@@ -147,10 +150,10 @@ export async function openOAuthConsentIfRequested(): Promise<void> {
   $('[data-act="deny"]', overlay).addEventListener('click', () => {
     void run(() => decide('deny', query), '操作失败');
   });
-  $('[data-act="dismiss"]', overlay).addEventListener('click', closeModal);
-  // Closing without a decision just leaves the page; the client gets no
-  // callback and its pending request expires on its side.
+  // Another view closing all modals still leaves the page; the client gets
+  // no callback and its pending request expires on its side.
   overlay.addEventListener('modal-closed', () => {
     if (!decided) leaveConsentPage();
   });
+  $<HTMLInputElement>('#mcp-token-name', overlay).focus();
 }

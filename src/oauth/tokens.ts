@@ -1,6 +1,7 @@
 import {
   agentTokenColumns,
-  createOAuthGrant,
+  oauthGrantInsertStatement,
+  oauthGrantPlaceholderHash,
   principalFromRow,
   type CreateAgentTokenInput,
 } from '../auth/agent-token';
@@ -8,10 +9,11 @@ import type { AgentPrincipal } from '../auth/principal';
 import type { AgentScope, AgentTokenRow } from '../types';
 import type { AuthorizationRequest } from './authorize';
 import { parseScopes } from './authorize';
-import { touchClient } from './clients';
+import { activeGrantForClientSql, touchClient } from './clients';
 import {
   ACCESS_TOKEN_TTL_SECONDS,
   AUTHORIZATION_CODE_TTL_SECONDS,
+  OAUTH_SCOPES,
   REFRESH_TOKEN_TTL_SECONDS,
   normalizeResource,
 } from './config';
@@ -23,10 +25,12 @@ const REFRESH_TOKEN_PREFIX = 'mcr_';
 const ACCESS_TOKEN_RE = /^mca_[A-Za-z0-9_-]{43}$/;
 const REFRESH_TOKEN_RE = /^mcr_[A-Za-z0-9_-]{43}$/;
 const CODE_RE = /^mco_[A-Za-z0-9_-]{43}$/;
-// Two refreshes racing (a client retrying after a timeout) look like reuse.
-// Inside this window the late one just fails; after it, reuse means the
-// refresh token leaked and the whole grant is revoked.
-const REFRESH_REUSE_GRACE_MS = 60 * 1000;
+// A refresh whose response was lost (timeout, dropped connection) leaves the
+// client holding a rotated token. Inside this window, presenting it again
+// mints a fresh pair, at most REFRESH_RETRY_LIMIT times; after the window,
+// reuse means the token leaked and the whole grant is revoked.
+export const REFRESH_REUSE_GRACE_MS = 60 * 1000;
+export const REFRESH_RETRY_LIMIT = 2;
 
 export type TokenError = { error: string; description: string };
 
@@ -39,10 +43,19 @@ export interface TokenResponse {
 }
 
 export interface GrantEvent {
-  kind: 'issued' | 'refreshed' | 'code_reuse' | 'refresh_reuse';
+  kind: 'issued' | 'refreshed' | 'refresh_retry' | 'code_reuse' | 'refresh_reuse';
   grantId: number | null;
   clientId: string;
+  // Reuse events: whether a grant was actually revoked. A code burned by a
+  // failed exchange, or a refresh reused inside the grace window, revokes nothing.
+  revoked?: boolean;
+  // 'issued': earlier grants of the same client that this one replaced.
+  replacedGrants?: number;
 }
+
+type ExchangeResult =
+  | { ok: true; tokens: TokenResponse; event: GrantEvent }
+  | { ok: false; error: TokenError; event?: GrantEvent };
 
 interface CodeRow {
   code_hash: string;
@@ -67,8 +80,27 @@ interface StoredTokenRow {
   scopes: string;
   expires_at: string;
   rotated_at: string | null;
+  reuse_count: number;
   revoked_at: string | null;
 }
+
+interface MintedPair {
+  response: TokenResponse;
+  access: MintedToken;
+  refresh: MintedToken;
+}
+
+interface MintedToken {
+  hash: string;
+  kind: 'access' | 'refresh';
+  scopes: AgentScope[];
+  expiresAt: string;
+}
+
+const invalidGrant = (description: string): { ok: false; error: TokenError } => ({
+  ok: false,
+  error: { error: 'invalid_grant', description },
+});
 
 // ---- Authorization codes ----
 
@@ -82,8 +114,8 @@ export async function issueAuthorizationCode(
   await db.prepare(`
     INSERT INTO oauth_codes
       (code_hash, client_id, client_name, redirect_uri, code_challenge, resource,
-       scopes, grant_policy, grant_id, expires_at, used_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)
+       scopes, grant_policy, grant_id, expires_at, used_at, claim_id, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
   `).bind(
     await sha256Base64Url(code),
     request.client.clientId,
@@ -101,77 +133,125 @@ export async function issueAuthorizationCode(
   return code;
 }
 
-export async function exchangeAuthorizationCode(
-  db: D1Database,
-  input: { code: string; clientId: string; redirectUri: string | null; codeVerifier: string; resource: string | null },
-  now = new Date(),
-): Promise<{ ok: true; tokens: TokenResponse; event: GrantEvent } | { ok: false; error: TokenError; event?: GrantEvent }> {
-  const invalid = (description: string): { ok: false; error: TokenError } => ({
-    ok: false,
-    error: { error: 'invalid_grant', description },
-  });
-  if (!CODE_RE.test(input.code)) return invalid('Invalid authorization code');
-  const codeHash = await sha256Base64Url(input.code);
-  const row = await db.prepare(`
+async function readCode(db: D1Database, codeHash: string): Promise<CodeRow | null> {
+  return db.prepare(`
     SELECT code_hash, client_id, client_name, redirect_uri, code_challenge, resource,
            scopes, grant_policy, grant_id, expires_at, used_at
     FROM oauth_codes
     WHERE code_hash = ?
   `).bind(codeHash).first<CodeRow>();
-  if (!row) return invalid('Invalid authorization code');
+}
+
+export async function exchangeAuthorizationCode(
+  db: D1Database,
+  input: { code: string; clientId: string; redirectUri: string | null; codeVerifier: string; resource: string | null },
+  now = new Date(),
+): Promise<ExchangeResult> {
+  if (!CODE_RE.test(input.code)) return invalidGrant('Invalid authorization code');
+  const codeHash = await sha256Base64Url(input.code);
+  const row = await readCode(db, codeHash);
+  if (!row) return invalidGrant('Invalid authorization code');
 
   const nowIso = now.toISOString();
-  // Claim the code before checking anything else, atomically, so two
-  // concurrent exchanges cannot both succeed. A failed check still burns it.
-  const claim = await db.prepare(`
-    UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL
-  `).bind(nowIso, codeHash).run();
-  if (Number(claim.meta.changes ?? 0) !== 1) {
-    // OAuth 2.1 §4.1.3: a reused code means it leaked; revoke what it issued.
-    const fresh = await db.prepare('SELECT grant_id FROM oauth_codes WHERE code_hash = ?')
-      .bind(codeHash).first<{ grant_id: number | null }>();
-    const grantId = fresh?.grant_id ?? row.grant_id;
-    if (grantId) await revokeGrant(db, grantId, nowIso);
-    return { ...invalid('Authorization code was already used'), event: { kind: 'code_reuse', grantId, clientId: row.client_id } };
+  if (row.used_at) return codeReuse(db, row, nowIso);
+
+  let problem: TokenError | null = null;
+  let policy: CreateAgentTokenInput | null = null;
+  if (row.expires_at <= nowIso) problem = { error: 'invalid_grant', description: 'Authorization code expired' };
+  else if (row.client_id !== input.clientId) problem = { error: 'invalid_grant', description: 'Authorization code was issued to another client' };
+  else if (input.redirectUri !== null && input.redirectUri !== row.redirect_uri) {
+    problem = { error: 'invalid_grant', description: 'redirect_uri does not match the authorization request' };
+  } else if (input.resource !== null && normalizeResource(input.resource) !== row.resource) {
+    problem = { error: 'invalid_target', description: 'resource does not match the authorization request' };
+  } else if (!await verifyPkce(input.codeVerifier, row.code_challenge)) {
+    problem = { error: 'invalid_grant', description: 'PKCE verification failed' };
+  } else {
+    try {
+      policy = JSON.parse(row.grant_policy) as CreateAgentTokenInput;
+    } catch {
+      problem = { error: 'invalid_grant', description: 'Authorization code is corrupt' };
+    }
+  }
+  if (problem || !policy) {
+    // A failed check still burns the code, so a stolen code cannot be retried
+    // against PKCE. It issued nothing, so there is nothing to revoke later.
+    await db.prepare('UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL')
+      .bind(nowIso, codeHash).run();
+    return { ok: false, error: problem ?? { error: 'invalid_grant', description: 'Authorization code is corrupt' } };
   }
 
-  if (row.expires_at <= nowIso) return invalid('Authorization code expired');
-  if (row.client_id !== input.clientId) return invalid('Authorization code was issued to another client');
-  if (input.redirectUri !== null && input.redirectUri !== row.redirect_uri) {
-    return invalid('redirect_uri does not match the authorization request');
-  }
-  if (input.resource !== null && normalizeResource(input.resource) !== row.resource) {
-    return { ok: false, error: { error: 'invalid_target', description: 'resource does not match the authorization request' } };
-  }
-  if (!await verifyPkce(input.codeVerifier, row.code_challenge)) {
-    return invalid('PKCE verification failed');
-  }
-
-  let policy: CreateAgentTokenInput;
-  try {
-    policy = JSON.parse(row.grant_policy) as CreateAgentTokenInput;
-  } catch {
-    return invalid('Authorization code is corrupt');
-  }
-  const grantId = await createOAuthGrant(db, policy, {
-    clientId: row.client_id,
-    clientName: row.client_name,
-    redirectUri: row.redirect_uri,
-  }, now);
-  await db.prepare('UPDATE oauth_codes SET grant_id = ? WHERE code_hash = ?').bind(grantId, codeHash).run();
-  await touchClient(db, row.client_id, nowIso);
-
+  // One batch (a D1 transaction) claims the code, replaces this client's
+  // earlier grants, creates the grant and its tokens, and links the code to
+  // the grant. Either all of it lands or none does, so a crash can neither
+  // burn a code without issuing tokens nor leave a grant the code cannot
+  // revoke on replay. Every write after the claim is guarded by claim_id, so
+  // when a concurrent exchange won the claim this batch changes nothing.
+  const claimId = randomCredential('');
+  const placeholderHash = oauthGrantPlaceholderHash();
+  const claimed = 'EXISTS (SELECT 1 FROM oauth_codes WHERE code_hash = ? AND claim_id = ?)';
+  const claimBinds = [codeHash, claimId];
   const grantExpiresAt = policy.expiresInDays === null
     ? null
     : new Date(now.getTime() + policy.expiresInDays * 86_400_000).toISOString();
-  const tokens = await issueTokenPair(db, {
-    grantId,
-    clientId: row.client_id,
-    resource: row.resource,
-    scopes: parseScopeJson(row.scopes),
-    grantExpiresAt,
-  }, now);
-  return { ok: true, tokens, event: { kind: 'issued', grantId, clientId: row.client_id } };
+  const pair = await mintTokenPair({ scopes: parseScopeJson(row.scopes), grantExpiresAt }, now);
+  const tokenInsert = { clientId: row.client_id, resource: row.resource, nowIso };
+
+  const results = await db.batch([
+    db.prepare('UPDATE oauth_codes SET used_at = ?, claim_id = ? WHERE code_hash = ? AND used_at IS NULL')
+      .bind(nowIso, claimId, codeHash),
+    // ChatGPT reuses one registered client per connection, so a new consent
+    // for the same client is a reconnect: the old grant would otherwise sit
+    // in the list as a second, stale "active" connection.
+    db.prepare(`
+      UPDATE oauth_tokens SET revoked_at = ?
+      WHERE revoked_at IS NULL AND grant_id IN (
+        SELECT id FROM agent_tokens WHERE kind = 'oauth' AND oauth_client_id = ? AND revoked_at IS NULL
+      ) AND ${claimed}
+    `).bind(nowIso, row.client_id, ...claimBinds),
+    db.prepare(`
+      UPDATE agent_tokens SET revoked_at = ?, updated_at = ?
+      WHERE kind = 'oauth' AND oauth_client_id = ? AND revoked_at IS NULL AND ${claimed}
+    `).bind(nowIso, nowIso, row.client_id, ...claimBinds),
+    oauthGrantInsertStatement(db, policy, {
+      clientId: row.client_id,
+      clientName: row.client_name,
+      redirectUri: row.redirect_uri,
+    }, { placeholderHash, now, guardSql: claimed, guardBinds: claimBinds }),
+    insertTokenStatement(db, pair.access, tokenInsert, { placeholderHash }),
+    insertTokenStatement(db, pair.refresh, tokenInsert, { placeholderHash }),
+    db.prepare(`
+      UPDATE oauth_codes SET grant_id = (SELECT id FROM agent_tokens WHERE token_hash = ?)
+      WHERE code_hash = ? AND claim_id = ?
+    `).bind(placeholderHash, ...claimBinds),
+  ]);
+
+  if (Number(results[0].meta.changes ?? 0) !== 1) {
+    // A concurrent exchange claimed the code first; its batch has committed,
+    // so the code now names the grant it created.
+    const fresh = await readCode(db, codeHash);
+    return codeReuse(db, fresh ?? row, nowIso);
+  }
+  const grant = await db.prepare('SELECT id FROM agent_tokens WHERE token_hash = ?')
+    .bind(placeholderHash).first<{ id: number }>();
+  const grantId = grant?.id ?? null;
+  await touchClient(db, row.client_id, nowIso);
+  return {
+    ok: true,
+    tokens: pair.response,
+    event: { kind: 'issued', grantId, clientId: row.client_id, replacedGrants: Number(results[2].meta.changes ?? 0) },
+  };
+}
+
+// OAuth 2.1 §4.1.3: a code presented twice may have leaked, so whatever it
+// issued is revoked. A code that never issued anything (its exchange failed
+// a check) has no grant, and the event says nothing was revoked.
+async function codeReuse(db: D1Database, row: CodeRow, nowIso: string): Promise<ExchangeResult> {
+  const grantId = row.grant_id;
+  const revoked = grantId ? await revokeGrant(db, grantId, nowIso) : false;
+  return {
+    ...invalidGrant('Authorization code was already used'),
+    event: { kind: 'code_reuse', grantId, clientId: row.client_id, revoked },
+  };
 }
 
 // ---- Refresh ----
@@ -180,86 +260,109 @@ export async function refreshAccessToken(
   db: D1Database,
   input: { refreshToken: string; clientId: string; scope: string | null; resource: string | null },
   now = new Date(),
-): Promise<{ ok: true; tokens: TokenResponse; event: GrantEvent } | { ok: false; error: TokenError; event?: GrantEvent }> {
-  const invalid = (description: string): { ok: false; error: TokenError } => ({
-    ok: false,
-    error: { error: 'invalid_grant', description },
-  });
-  if (!REFRESH_TOKEN_RE.test(input.refreshToken)) return invalid('Invalid refresh token');
+): Promise<ExchangeResult> {
+  if (!REFRESH_TOKEN_RE.test(input.refreshToken)) return invalidGrant('Invalid refresh token');
   const tokenHash = await sha256Base64Url(input.refreshToken);
-  const row = await db.prepare(`
-    SELECT token_hash, kind, grant_id, client_id, resource, scopes, expires_at, rotated_at, revoked_at
-    FROM oauth_tokens
-    WHERE token_hash = ? AND kind = 'refresh'
-  `).bind(tokenHash).first<StoredTokenRow>();
-  if (!row) return invalid('Invalid refresh token');
-  if (row.client_id !== input.clientId) return invalid('Refresh token was issued to another client');
+  const row = await readRefreshToken(db, tokenHash);
+  if (!row) return invalidGrant('Invalid refresh token');
+  if (row.client_id !== input.clientId) return invalidGrant('Refresh token was issued to another client');
 
   const nowIso = now.toISOString();
-  if (row.revoked_at) return invalid('Refresh token was revoked');
-  if (row.rotated_at) return handleRefreshReuse(db, row, now);
-  if (row.expires_at <= nowIso) return invalid('Refresh token expired');
+  if (row.revoked_at) return invalidGrant('Refresh token was revoked');
+  if (row.expires_at <= nowIso) return invalidGrant('Refresh token expired');
   if (input.resource !== null && normalizeResource(input.resource) !== row.resource) {
     return { ok: false, error: { error: 'invalid_target', description: 'resource does not match the grant' } };
   }
+  if (row.rotated_at && !withinGrace(row.rotated_at, now)) return refreshReuse(db, row, nowIso);
 
   const grant = await activeGrant(db, row.grant_id, nowIso);
-  if (!grant) return invalid('The authorization was revoked or expired');
+  if (!grant) return invalidGrant('The authorization was revoked or expired');
 
   const granted = parseScopeJson(row.scopes);
-  let accessScopes = granted;
-  if (input.scope !== null) {
-    // RFC 6749 §6: a refresh may narrow scope but never widen it.
-    const requested = input.scope.split(/\s+/).filter(Boolean);
-    if (requested.some((scope) => !granted.includes(scope as AgentScope))) {
-      return { ok: false, error: { error: 'invalid_scope', description: 'Requested scope exceeds the grant' } };
-    }
-    accessScopes = parseScopes(input.scope);
+  const accessScopes = narrowScopes(granted, input.scope);
+  if (!accessScopes) {
+    return { ok: false, error: { error: 'invalid_scope', description: 'Requested scope exceeds the grant' } };
   }
 
-  const rotate = await db.prepare(`
-    UPDATE oauth_tokens SET rotated_at = ?
-    WHERE token_hash = ? AND rotated_at IS NULL AND revoked_at IS NULL
-  `).bind(nowIso, tokenHash).run();
-  if (Number(rotate.meta.changes ?? 0) !== 1) {
-    return handleRefreshReuse(db, { ...row, rotated_at: nowIso }, now);
+  // Rotation and the new pair land in one batch; the inserts are guarded by
+  // this request's rotation_id, so a refresh that loses a race to a
+  // concurrent one writes nothing.
+  const rotationId = randomCredential('');
+  const pair = await mintTokenPair({ scopes: granted, accessScopes, grantExpiresAt: grant.expires_at }, now);
+  const rotate = row.rotated_at
+    // Retry after a lost response: the token was already rotated inside the
+    // grace window. Count the retry instead of rotating again.
+    ? db.prepare(`
+        UPDATE oauth_tokens SET reuse_count = reuse_count + 1, rotation_id = ?
+        WHERE token_hash = ? AND rotated_at IS NOT NULL AND rotated_at > ?
+          AND revoked_at IS NULL AND reuse_count < ?
+      `).bind(rotationId, tokenHash, new Date(now.getTime() - REFRESH_REUSE_GRACE_MS).toISOString(), REFRESH_RETRY_LIMIT)
+    : db.prepare(`
+        UPDATE oauth_tokens SET rotated_at = ?, rotation_id = ?
+        WHERE token_hash = ? AND rotated_at IS NULL AND revoked_at IS NULL
+      `).bind(nowIso, rotationId, tokenHash);
+  const guard = { sql: 'EXISTS (SELECT 1 FROM oauth_tokens WHERE token_hash = ? AND rotation_id = ?)', binds: [tokenHash, rotationId] };
+  const tokenInsert = { clientId: row.client_id, resource: row.resource, nowIso };
+  const results = await db.batch([
+    rotate,
+    insertTokenStatement(db, pair.access, tokenInsert, { grantId: row.grant_id, guard }),
+    insertTokenStatement(db, pair.refresh, tokenInsert, { grantId: row.grant_id, guard }),
+  ]);
+
+  if (Number(results[0].meta.changes ?? 0) !== 1) {
+    // Lost a race, or the retry budget is spent. Inside the window that is
+    // not evidence of theft, so nothing is revoked.
+    const fresh = await readRefreshToken(db, tokenHash);
+    if (fresh?.rotated_at && !withinGrace(fresh.rotated_at, now)) return refreshReuse(db, fresh, nowIso);
+    return {
+      ...invalidGrant('Refresh token was already used'),
+      event: { kind: 'refresh_reuse', grantId: row.grant_id, clientId: row.client_id, revoked: false },
+    };
   }
-
-  const tokens = await issueTokenPair(db, {
-    grantId: row.grant_id,
-    clientId: row.client_id,
-    resource: row.resource,
-    scopes: granted,
-    accessScopes,
-    grantExpiresAt: grant.expires_at,
-  }, now);
-  return { ok: true, tokens, event: { kind: 'refreshed', grantId: row.grant_id, clientId: row.client_id } };
+  await touchClient(db, row.client_id, nowIso);
+  return {
+    ok: true,
+    tokens: pair.response,
+    event: { kind: row.rotated_at ? 'refresh_retry' : 'refreshed', grantId: row.grant_id, clientId: row.client_id },
+  };
 }
 
-async function handleRefreshReuse(
-  db: D1Database,
-  row: StoredTokenRow,
-  now: Date,
-): Promise<{ ok: false; error: TokenError; event?: GrantEvent }> {
-  const error = { error: 'invalid_grant', description: 'Refresh token was already used' };
-  const rotatedAt = row.rotated_at ? Date.parse(row.rotated_at) : now.getTime();
-  if (now.getTime() - rotatedAt <= REFRESH_REUSE_GRACE_MS) return { ok: false, error };
-  await revokeGrant(db, row.grant_id, now.toISOString());
-  return { ok: false, error, event: { kind: 'refresh_reuse', grantId: row.grant_id, clientId: row.client_id } };
+async function readRefreshToken(db: D1Database, tokenHash: string): Promise<StoredTokenRow | null> {
+  return db.prepare(`
+    SELECT token_hash, kind, grant_id, client_id, resource, scopes, expires_at, rotated_at, reuse_count, revoked_at
+    FROM oauth_tokens
+    WHERE token_hash = ? AND kind = 'refresh'
+  `).bind(tokenHash).first<StoredTokenRow>();
 }
 
-async function issueTokenPair(
-  db: D1Database,
-  input: {
-    grantId: number;
-    clientId: string;
-    resource: string;
-    scopes: AgentScope[];
-    accessScopes?: AgentScope[];
-    grantExpiresAt: string | null;
-  },
+function withinGrace(rotatedAt: string, now: Date): boolean {
+  return now.getTime() - Date.parse(rotatedAt) <= REFRESH_REUSE_GRACE_MS;
+}
+
+async function refreshReuse(db: D1Database, row: StoredTokenRow, nowIso: string): Promise<ExchangeResult> {
+  const revoked = await revokeGrant(db, row.grant_id, nowIso);
+  return {
+    ...invalidGrant('Refresh token was already used'),
+    event: { kind: 'refresh_reuse', grantId: row.grant_id, clientId: row.client_id, revoked },
+  };
+}
+
+// RFC 6749 §6: a refresh may narrow scope but never widen it. Values this
+// server does not define (offline_access, openid, …) are ignored, as at the
+// authorization endpoint; a scope parameter naming none of ours, or an empty
+// one, keeps the grant's scopes. Returns null when a known scope exceeds the grant.
+function narrowScopes(granted: AgentScope[], rawScope: string | null): AgentScope[] | null {
+  if (rawScope === null) return granted;
+  const requested = rawScope.split(/\s+/).filter((scope) => (OAUTH_SCOPES as readonly string[]).includes(scope));
+  if (requested.length === 0) return granted;
+  if (requested.some((scope) => !granted.includes(scope as AgentScope))) return null;
+  return parseScopes(requested.join(' '));
+}
+
+async function mintTokenPair(
+  input: { scopes: AgentScope[]; accessScopes?: AgentScope[]; grantExpiresAt: string | null },
   now: Date,
-): Promise<TokenResponse> {
+): Promise<MintedPair> {
   const accessToken = randomCredential(ACCESS_TOKEN_PREFIX);
   const refreshToken = randomCredential(REFRESH_TOKEN_PREFIX);
   const accessScopes = input.accessScopes ?? input.scopes;
@@ -267,31 +370,55 @@ async function issueTokenPair(
   const cap = input.grantExpiresAt ? Date.parse(input.grantExpiresAt) : Number.POSITIVE_INFINITY;
   const accessExpiry = Math.min(now.getTime() + ACCESS_TOKEN_TTL_SECONDS * 1000, cap);
   const refreshExpiry = Math.min(now.getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000, cap);
-  const nowIso = now.toISOString();
-
-  const insert = `
-    INSERT INTO oauth_tokens
-      (token_hash, kind, grant_id, client_id, resource, scopes, expires_at, rotated_at, revoked_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
-  `;
-  await db.batch([
-    db.prepare(insert).bind(
-      await sha256Base64Url(accessToken), 'access', input.grantId, input.clientId, input.resource,
-      JSON.stringify(accessScopes), new Date(accessExpiry).toISOString(), nowIso,
-    ),
-    db.prepare(insert).bind(
-      await sha256Base64Url(refreshToken), 'refresh', input.grantId, input.clientId, input.resource,
-      JSON.stringify(input.scopes), new Date(refreshExpiry).toISOString(), nowIso,
-    ),
-  ]);
-
   return {
-    access_token: accessToken,
-    token_type: 'Bearer',
-    expires_in: Math.max(1, Math.floor((accessExpiry - now.getTime()) / 1000)),
-    refresh_token: refreshToken,
-    scope: accessScopes.join(' '),
+    response: {
+      access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: Math.max(1, Math.floor((accessExpiry - now.getTime()) / 1000)),
+      refresh_token: refreshToken,
+      scope: accessScopes.join(' '),
+    },
+    access: {
+      hash: await sha256Base64Url(accessToken),
+      kind: 'access',
+      scopes: accessScopes,
+      expiresAt: new Date(accessExpiry).toISOString(),
+    },
+    refresh: {
+      hash: await sha256Base64Url(refreshToken),
+      kind: 'refresh',
+      scopes: input.scopes,
+      expiresAt: new Date(refreshExpiry).toISOString(),
+    },
   };
+}
+
+const TOKEN_INSERT_COLUMNS = `
+  token_hash, kind, grant_id, client_id, resource, scopes, expires_at,
+  rotated_at, rotation_id, reuse_count, revoked_at, created_at`;
+
+// The grant is either known (refresh) or the row the same batch just
+// inserted under a placeholder hash (code exchange). Either way the insert
+// selects nothing, and so writes nothing, unless its guard holds.
+function insertTokenStatement(
+  db: D1Database,
+  token: MintedToken,
+  meta: { clientId: string; resource: string; nowIso: string },
+  grant: { grantId: number; guard: { sql: string; binds: unknown[] } } | { placeholderHash: string },
+): D1PreparedStatement {
+  const values = [JSON.stringify(token.scopes), token.expiresAt];
+  if ('placeholderHash' in grant) {
+    return db.prepare(`
+      INSERT INTO oauth_tokens (${TOKEN_INSERT_COLUMNS})
+      SELECT ?, ?, a.id, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?
+      FROM agent_tokens a WHERE a.token_hash = ?
+    `).bind(token.hash, token.kind, meta.clientId, meta.resource, ...values, meta.nowIso, grant.placeholderHash);
+  }
+  return db.prepare(`
+    INSERT INTO oauth_tokens (${TOKEN_INSERT_COLUMNS})
+    SELECT ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?
+    WHERE ${grant.guard.sql}
+  `).bind(token.hash, token.kind, grant.grantId, meta.clientId, meta.resource, ...values, meta.nowIso, ...grant.guard.binds);
 }
 
 // ---- Verification at the MCP endpoint ----
@@ -339,14 +466,16 @@ export async function verifyAccessToken(
 
 // ---- Revocation and cleanup ----
 
-export async function revokeGrant(db: D1Database, grantId: number, nowIso: string): Promise<void> {
-  await db.batch([
+// Returns whether anything was still live to revoke.
+export async function revokeGrant(db: D1Database, grantId: number, nowIso: string): Promise<boolean> {
+  const results = await db.batch([
     db.prepare('UPDATE oauth_tokens SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL').bind(nowIso, grantId),
     db.prepare(`
       UPDATE agent_tokens SET revoked_at = ?, updated_at = ?
       WHERE id = ? AND kind = 'oauth' AND revoked_at IS NULL
     `).bind(nowIso, nowIso, grantId),
   ]);
+  return results.some((result) => Number(result.meta.changes ?? 0) > 0);
 }
 
 // RFC 7009. Revoking a refresh token ends the whole grant (the client
@@ -375,20 +504,27 @@ export async function revokeToken(
   return { grantId: row.grant_id, kind: row.kind };
 }
 
+export const CLIENT_IDLE_PRUNE_DAYS = 90;
+
 export async function pruneOAuthState(db: D1Database, now = new Date()): Promise<void> {
   const nowIso = now.toISOString();
   const dayAgo = new Date(now.getTime() - 86_400_000).toISOString();
-  const weekAgo = new Date(now.getTime() - 7 * 86_400_000).toISOString();
+  const idleCutoff = new Date(now.getTime() - CLIENT_IDLE_PRUNE_DAYS * 86_400_000).toISOString();
   await db.batch([
     // Used codes stay a day so a late replay is still detected as reuse.
     db.prepare('DELETE FROM oauth_codes WHERE expires_at < ?').bind(dayAgo),
     // Rotated refresh tokens are kept until they expire for reuse detection.
     db.prepare('DELETE FROM oauth_tokens WHERE expires_at < ?').bind(nowIso),
-    // Registrations that never completed an authorization.
+    // Registrations idle for a long time and not backing any live grant.
+    // ChatGPT registers once and keeps reusing the client, so a client that
+    // still holds a grant is kept however long it has been idle; a client
+    // that never finished an authorization gets the same long window,
+    // because the administrator may approve it days later.
     db.prepare(`
       DELETE FROM oauth_clients
-      WHERE last_used_at IS NULL AND created_at < ?
-    `).bind(weekAgo),
+      WHERE COALESCE(last_used_at, created_at) < ?
+        AND NOT EXISTS (${activeGrantForClientSql('oauth_clients.client_id')})
+    `).bind(idleCutoff),
   ]);
 }
 

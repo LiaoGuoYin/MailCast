@@ -26,7 +26,9 @@ function maskToken(token: string): string {
 // Safari only lets a page write the clipboard inside the click handler.
 // ClipboardItem accepts a promise, so the reveal request can resolve after
 // the handler returns; other browsers fall back to writeText once it does.
-async function copyLater(getText: () => Promise<string>, label: string): Promise<void> {
+// Resolves to whether the clipboard actually took the text, so the caller
+// never reports a copy that did not happen (copyText toasts the failure).
+async function copyLater(getText: () => Promise<string>, label: string): Promise<boolean> {
   const textPromise = getText();
   if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
     try {
@@ -34,13 +36,13 @@ async function copyLater(getText: () => Promise<string>, label: string): Promise
         new ClipboardItem({ 'text/plain': textPromise.then((text) => new Blob([text], { type: 'text/plain' })) }),
       ]);
       toast(`${label}已复制`, 'success');
-      return;
+      return true;
     } catch {
       // Rethrows here if the reveal itself failed; otherwise retry below.
       await textPromise;
     }
   }
-  await copyText(await textPromise, label);
+  return copyText(await textPromise, label);
 }
 
 const agentsView = (() => {
@@ -182,6 +184,7 @@ const agentsView = (() => {
           <div class="mcp-token-title">
             <strong>${escapeHtml(token.name)}</strong>
             ${isOAuth ? '<span class="mcp-tag is-oauth">OAuth</span>' : ''}
+            ${isOAuth && token.status === 'active' && !token.oauth_connected ? '<span class="mcp-tag is-warn">需重新连接</span>' : ''}
             <span class="mcp-state is-${escapeHtml(token.status)}">${statusLabel}</span>
           </div>
           <div class="mcp-token-tags">${prefixTags}${token.allow_plus_tags && !allPrefixes ? '<span class="mcp-tag mono">+tag</span>' : ''}${scopeTags}</div>
@@ -197,7 +200,13 @@ const agentsView = (() => {
       return '<p class="mcp-token-note">创建于旧版本，只保存了哈希，无法再次复制。可以按相同权限生成一个可复制的新 Token，原 Token 继续有效。</p>';
     }
     if (token.copy_state === 'key_changed') {
-      return '<p class="mcp-token-note">管理密码更换后无法解密，Token 本身仍然有效。可以按相同权限生成一个可复制的新 Token。</p>';
+      return '<p class="mcp-token-note">TOKEN_VAULT_KEY 更换后无法解密，Token 本身仍然有效。可以按相同权限生成一个可复制的新 Token。</p>';
+    }
+    if (token.copy_state === 'vault_disabled') {
+      return '<p class="mcp-token-note">未配置有效的 TOKEN_VAULT_KEY，复制功能已停用，Token 本身仍然有效。</p>';
+    }
+    if (token.kind === 'oauth' && !token.oauth_connected) {
+      return '<p class="mcp-token-note">刷新凭据已失效或过期，需要在客户端里重新连接。</p>';
     }
     return '';
   }
@@ -240,6 +249,12 @@ const agentsView = (() => {
     const bar = $('#mcp-usage-bar');
     bar.style.width = `${limit > 0 ? Math.min(100, (used / limit) * 100) : 0}%`;
     bar.classList.toggle('is-full', limit > 0 && used >= limit);
+
+    const vaultBanner = $('#mcp-vault-banner');
+    vaultBanner.hidden = mcpData.token_vault === 'ready';
+    $('[data-vault-message]', vaultBanner).textContent = mcpData.token_vault === 'invalid'
+      ? 'TOKEN_VAULT_KEY 格式无效（需要 32 字节以上的随机值，base64 或 hex 编码，且不能与管理密码相同），复制功能已停用。'
+      : '未配置 TOKEN_VAULT_KEY：新建的 Token 只显示一次，复制功能已停用。现有 Token 不受影响。';
 
     $('#mcp-token-count').textContent = tokens.length ? `${activeCount} 个有效` : '';
     $('#mcp-tokens-footer').hidden = activeCount < 2;
@@ -401,6 +416,7 @@ const agentsView = (() => {
     mountSnippet($('#mcp-config-snippet'), TOKEN_PLACEHOLDER);
     $('#mcp-endpoint-url').textContent = endpointUrl();
     $('#mcp-copy-endpoint').innerHTML = ICONS.copy;
+    $('#mcp-vault-banner').insertAdjacentHTML('afterbegin', ICONS.alert);
     $('#mcp-copy-endpoint').addEventListener('click', () => void copyText(endpointUrl(), '端点地址'));
     $('#mcp-create-token').addEventListener('click', openCreateModal);
 

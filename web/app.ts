@@ -101,20 +101,42 @@ function relTime(str: string | null | undefined): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-async function copyText(text: string, label = '内容'): Promise<void> {
+// Legacy fallback for contexts without the async Clipboard API (plain http,
+// some embedded browsers). execCommand reports failure by returning false.
+function copyWithExecCommand(text: string): boolean {
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    copied = false;
+  }
+  ta.remove();
+  active?.focus();
+  return copied;
+}
+
+// Resolves to whether the text actually reached the clipboard, and tells the
+// user either way: a "copied" toast after a silent failure would leave them
+// pasting stale clipboard contents, which for a token means a broken config.
+async function copyText(text: string, label = '内容'): Promise<boolean> {
+  let copied = false;
   try {
     await navigator.clipboard.writeText(text);
+    copied = true;
   } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
+    copied = copyWithExecCommand(text);
   }
-  toast(`${label}已复制`, 'success');
+  if (copied) toast(`${label}已复制`, 'success');
+  else toast(`${label}复制失败：浏览器拒绝了剪贴板访问，请手动选中复制`, 'error');
+  return copied;
 }
 
 function formatBytes(bytes: number): string {
@@ -188,9 +210,13 @@ const openOverlays: HTMLDivElement[] = [];
 const modalReturnFocus = new WeakMap<HTMLDivElement, HTMLElement | null>();
 let modalTitleSeq = 0;
 
+// Modals that only close through their own buttons. Used where an accidental
+// Esc or backdrop click would silently drop a pending decision.
+const undismissibleOverlays = new WeakSet<HTMLElement>();
+
 function openModal(
   contentHtml: string,
-  { small = false, wide = false, fullscreen = false, stack = false } = {},
+  { small = false, wide = false, fullscreen = false, stack = false, dismissible = true } = {},
 ): HTMLDivElement {
   if (!stack) closeAllModals();
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -208,8 +234,9 @@ function openModal(
   $('#modal-root').appendChild(overlay);
   openOverlays.push(overlay);
 
+  if (!dismissible) undismissibleOverlays.add(overlay);
   overlay.addEventListener('mousedown', (e) => {
-    if (e.target === overlay) closeModal();
+    if (e.target === overlay && dismissible) closeModal();
   });
   requestAnimationFrame(() => overlay.classList.add('open'));
   return overlay;
@@ -242,7 +269,7 @@ function modalFocusableElements(root: HTMLElement): HTMLElement[] {
 document.addEventListener('keydown', (e) => {
   if (!openOverlays.length) return;
   if (e.key === 'Escape') {
-    closeModal();
+    if (!undismissibleOverlays.has(openOverlays[openOverlays.length - 1])) closeModal();
     return;
   }
   if (e.key === 'Tab') {

@@ -1,10 +1,6 @@
-const encoder = new TextEncoder();
+import { encodeBase64Url } from '../utils/base64url';
 
-export function encodeBase64Url(value: Uint8Array): string {
-  let binary = '';
-  for (const byte of value) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
+const encoder = new TextEncoder();
 
 // 32 random bytes = 256 bits; the prefix tells credential kinds apart in
 // logs and lets the MCP handler route a bearer without a database lookup.

@@ -4,7 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/index';
 import { createAdminSession } from '../src/auth/session';
-import { clearClientMetadataCache, resetRegistrationRateLimit } from '../src/oauth/clients';
+import { MAX_REGISTERED_CLIENTS, MAX_REGISTRATIONS_PER_NETWORK, networkBucket } from '../src/oauth/clients';
+import { REFRESH_RETRY_LIMIT } from '../src/oauth/tokens';
 import { createSqliteD1, type SqliteD1 } from './helpers/sqlite-d1';
 import type { Env } from '../src/types';
 
@@ -16,6 +17,8 @@ const ORIGIN = 'https://mail.example.test';
 const MCP_URL = `${ORIGIN}/mcp`;
 const REDIRECT = 'https://client.example.test/callback';
 const ADMIN_PASSWORD = 'test-admin-password-0001';
+// Fresh random vault key per run; never a real Secret.
+const TOKEN_VAULT_KEY = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
 
 let db: SqliteD1;
 let env: Env;
@@ -62,10 +65,10 @@ function mcp(token: string | null, method: string, params: Record<string, unknow
   }, env);
 }
 
-async function register(body: Record<string, unknown> = {}) {
+async function register(body: Record<string, unknown> = {}, ip = '') {
   const res = await request('/api/oauth/register', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(ip ? { 'CF-Connecting-IP': ip } : {}) },
     body: JSON.stringify({ client_name: 'Test Client', redirect_uris: [REDIRECT], ...body }),
   });
   return { res, json: await res.json() as Record<string, unknown> };
@@ -117,10 +120,8 @@ async function auditText(): Promise<string> {
 
 beforeEach(async () => {
   db = createSqliteD1();
-  env = { DB: db, ADMIN_PASSWORD } as unknown as Env;
+  env = { DB: db, ADMIN_PASSWORD, TOKEN_VAULT_KEY } as unknown as Env;
   adminToken = (await createAdminSession(db, ADMIN_PASSWORD)).token;
-  resetRegistrationRateLimit();
-  clearClientMetadataCache();
 });
 
 afterEach(() => {
@@ -141,7 +142,7 @@ describe('discovery', () => {
     }
   });
 
-  it('serves authorization server metadata advertising S256, DCR and CIMD', async () => {
+  it('serves authorization server metadata advertising S256 and DCR, not CIMD', async () => {
     const res = await request('/.well-known/oauth-authorization-server');
     const body = await res.json() as Record<string, unknown>;
     expect(body.issuer).toBe(ORIGIN);
@@ -150,7 +151,9 @@ describe('discovery', () => {
     expect(body.registration_endpoint).toBe(`${ORIGIN}/api/oauth/register`);
     expect(body.code_challenge_methods_supported).toEqual(['S256']);
     expect(body.grant_types_supported).toEqual(['authorization_code', 'refresh_token']);
-    expect(body.client_id_metadata_document_supported).toBe(true);
+    // ChatGPT prefers CIMD when advertised, and its document cannot be
+    // fetched from a Worker, so it must not be advertised.
+    expect(body).not.toHaveProperty('client_id_metadata_document_supported');
     expect(body.authorization_response_iss_parameter_supported).toBe(true);
   });
 
@@ -163,8 +166,14 @@ describe('discovery', () => {
     expect(challenge).not.toContain('error=');
   });
 
+  it('answers the OpenID discovery probe with a JSON 404', async () => {
+    const res = await request('/.well-known/openid-configuration');
+    expect(res.status).toBe(404);
+    expect(res.headers.get('Content-Type')).toContain('application/json');
+  });
+
   it('adds error="invalid_token" when a presented token is rejected', async () => {
-    const res = await mcp('mca_not-a-real-token-value-000000000000000000', 'initialize');
+    const res = await mcp(`mca_${'0'.repeat(43)}`, 'initialize');
     expect(res.status).toBe(401);
     expect(res.headers.get('WWW-Authenticate')).toContain('error="invalid_token"');
   });
@@ -190,15 +199,75 @@ describe('dynamic client registration', () => {
     expect(res.status).toBe(201);
   });
 
-  it('rejects unsupported grant types and auth methods', async () => {
+  it('rejects only metadata that cannot work, and replaces what it does not support (RFC 7591 §3.2.1)', async () => {
     expect((await register({ grant_types: ['client_credentials'] })).res.status).toBe(400);
-    expect((await register({ token_endpoint_auth_method: 'private_key_jwt' })).res.status).toBe(400);
+    expect((await register({ response_types: ['token'] })).res.status).toBe(400);
+    expect((await register({ token_endpoint_auth_method: 42 })).res.status).toBe(400);
+
+    const tolerant = await register({
+      grant_types: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
+      token_endpoint_auth_method: 'private_key_jwt',
+    });
+    expect(tolerant.res.status).toBe(201);
+    expect(tolerant.json.token_endpoint_auth_method).toBe('none');
+    expect(tolerant.json.client_secret).toBeUndefined();
+    expect(tolerant.json.grant_types).toEqual(['authorization_code', 'refresh_token']);
   });
 
-  it('rate-limits registrations per IP', async () => {
-    let last = 0;
-    for (let i = 0; i < 21; i += 1) last = (await register()).res.status;
-    expect(last).toBe(429);
+  it('rate-limits registrations per network in D1, so the limit holds across isolates', async () => {
+    for (let i = 0; i < MAX_REGISTRATIONS_PER_NETWORK; i += 1) {
+      expect((await register({}, '203.0.113.5')).res.status).toBe(201);
+    }
+    const limited = await register({}, '203.0.113.5');
+    expect(limited.res.status).toBe(429);
+    expect(limited.json.error).toBe('slow_down');
+    // Another network is unaffected.
+    expect((await register({}, '198.51.100.7')).res.status).toBe(201);
+    // The window slides: an hour later the network may register again.
+    await db.prepare("UPDATE oauth_clients SET created_at = '2000-01-01T00:00:00.000Z'").run();
+    expect((await register({}, '203.0.113.5')).res.status).toBe(201);
+  });
+
+  it('buckets IPv6 by /64', async () => {
+    expect(networkBucket('2001:db8:1:2::1')).toBe('2001:db8:1:2::/64');
+    expect(networkBucket('2001:0db8:0001:0002:ffff:ffff:ffff:ffff')).toBe('2001:db8:1:2::/64');
+    expect(networkBucket('::1')).toBe('0:0:0:0::/64');
+    expect(networkBucket('203.0.113.5')).toBe('203.0.113.5');
+    for (let i = 0; i < MAX_REGISTRATIONS_PER_NETWORK; i += 1) await register({}, `2001:db8:1:2::${i.toString(16)}`);
+    expect((await register({}, '2001:db8:1:2:abcd::1')).res.status).toBe(429);
+    expect((await register({}, '2001:db8:1:3::1')).res.status).toBe(201);
+  });
+
+  it('at the cap, evicts the least recently used idle client but never one with a live grant', async () => {
+    const { clientId: liveClient } = await connect();
+    // Fill the table with stale, never-authorized registrations, older than the live one.
+    await db.prepare(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+      INSERT INTO oauth_clients (client_id, redirect_uris, created_ip_bucket, created_at)
+      SELECT 'mcc_filler' || i, '[]', 'filler', '2000-01-01T00:00:' || printf('%02d', i % 60) || '.000Z' FROM n
+    `).bind(MAX_REGISTERED_CLIENTS - 1).run();
+    const count = async () => (await db.prepare('SELECT COUNT(*) AS n FROM oauth_clients').first<number>('n'));
+    expect(await count()).toBe(MAX_REGISTERED_CLIENTS);
+
+    expect((await register()).res.status).toBe(201);
+    expect(await count()).toBe(MAX_REGISTERED_CLIENTS);
+    expect(await db.prepare('SELECT 1 AS x FROM oauth_clients WHERE client_id = ?').bind(liveClient).first('x')).toBe(1);
+
+    // With every client backing a live grant, registration is refused rather
+    // than evicting a working connection.
+    await db.prepare("DELETE FROM oauth_clients WHERE client_id <> ?").bind(liveClient).run();
+    await db.prepare(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+      INSERT INTO oauth_clients (client_id, redirect_uris, created_at) SELECT 'mcc_held' || i, '[]', '2000-01-01T00:00:00.000Z' FROM n
+    `).bind(MAX_REGISTERED_CLIENTS - 1).run();
+    await db.prepare(`
+      INSERT INTO agent_tokens (token_hash, token_hint, kind, name, oauth_client_id, prefixes, scopes, created_at, updated_at)
+      SELECT 'oauth:held' || client_id, '', 'oauth', 'held', client_id, '["*"]', '["mail:read"]', created_at, created_at
+      FROM oauth_clients WHERE client_id LIKE 'mcc_held%'
+    `).run();
+    const refused = await register();
+    expect(refused.res.status).toBe(503);
+    expect(await count()).toBe(MAX_REGISTERED_CLIENTS);
   });
 });
 
@@ -221,6 +290,18 @@ describe('authorization request validation', () => {
       expect(res.headers.get('Location')).toBeNull();
       expect(res.headers.get('Content-Type')).toContain('text/html');
     }
+  });
+
+  it('matches a loopback redirect on any port but nothing else loosely (RFC 8252 §7.3)', async () => {
+    const { json: client } = await register({ redirect_uris: ['http://127.0.0.1:1234/callback'] });
+    const { challenge } = await pkcePair();
+    const status = async (redirect: string) => (await request(`/api/oauth/authorize?${await authorizeQuery(String(client.client_id), challenge, { redirect_uri: redirect })}`)).status;
+    expect(await status('http://127.0.0.1:1234/callback')).toBe(302);
+    expect(await status('http://127.0.0.1:53111/callback')).toBe(302);
+    expect(await status('http://127.0.0.1:53111/other')).toBe(400);
+    expect(await status('http://localhost:53111/callback')).toBe(400);
+    expect(await status('https://127.0.0.1:53111/callback')).toBe(400);
+    expect(await status('http://127.0.0.1:53111/callback?x=1')).toBe(400);
   });
 
   it('sends a valid request to the console consent page with the query intact', async () => {
@@ -270,12 +351,29 @@ describe('consent', () => {
       query: await authorizeQuery(String(client.client_id), challenge, { scope: 'mail:read' }),
     });
     expect(res.status).toBe(200);
-    const body = await res.json() as { client: Record<string, string>; requested_scopes: string[]; resource: string };
+    const body = await res.json() as {
+      client: Record<string, string>; requested_scopes: string[]; resource: string; scopes_requested: boolean; existing_grants: number;
+    };
     expect(body.client.client_name).toBe('Test Client');
-    expect(body.client.source).toBe('registered');
+    expect(body.client).not.toHaveProperty('source');
     expect(body.client.redirect_host).toBe('client.example.test');
     expect(body.requested_scopes).toEqual(['mail:read']);
+    expect(body.scopes_requested).toBe(true);
+    expect(body.existing_grants).toBe(0);
     expect(body.resource).toBe(MCP_URL);
+  });
+
+  it('flags a request without MailCast scopes and one that would replace a grant', async () => {
+    const { clientId } = await connect();
+    const { challenge } = await pkcePair();
+    const res = await admin('/api/settings/mcp/oauth/preview', {
+      query: await authorizeQuery(clientId, challenge, { scope: 'openid offline_access' }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { scopes_requested: boolean; requested_scopes: string[]; existing_grants: number };
+    expect(body.scopes_requested).toBe(false);
+    expect(body.requested_scopes).toEqual(['mail:read', 'mail:send']);
+    expect(body.existing_grants).toBe(1);
   });
 
   it('refuses to grant scopes beyond what the client requested', async () => {
@@ -326,7 +424,17 @@ describe('token endpoint and MCP access', () => {
     const res = await request('/api/settings/mcp', { headers: { Authorization: `Bearer ${adminToken}` } });
     const { tokens } = await res.json() as { tokens: Array<Record<string, unknown>> };
     const grant = tokens.find((t) => t.kind === 'oauth');
-    expect(grant).toMatchObject({ name: 'ChatGPT', copy_state: 'oauth', oauth_client_name: 'Test Client', oauth_redirect_host: 'client.example.test' });
+    expect(grant).toMatchObject({
+      name: 'ChatGPT', copy_state: 'oauth', oauth_connected: true, oauth_client_name: 'Test Client', oauth_redirect_host: 'client.example.test',
+    });
+  });
+
+  it('marks a grant whose refresh token lapsed as needing a reconnect', async () => {
+    await connect();
+    await db.prepare("UPDATE oauth_tokens SET expires_at = '2000-01-01T00:00:00.000Z' WHERE kind = 'refresh'").run();
+    const res = await request('/api/settings/mcp', { headers: { Authorization: `Bearer ${adminToken}` } });
+    const { tokens } = await res.json() as { tokens: Array<Record<string, unknown>> };
+    expect(tokens.find((t) => t.kind === 'oauth')).toMatchObject({ status: 'active', oauth_connected: false });
   });
 
   it('rejects the access token on a different audience (host)', async () => {
@@ -380,6 +488,101 @@ describe('token endpoint and MCP access', () => {
     expect(await auditText()).toContain('auth.oauth.code_reuse');
   });
 
+  it('a code burned by a failed check revokes nothing when replayed', async () => {
+    const { clientId: other } = await connect();
+    const { json: client } = await register();
+    const { verifier, challenge } = await pkcePair();
+    const approve = await admin('/api/settings/mcp/oauth/approve', {
+      query: await authorizeQuery(String(client.client_id), challenge),
+      policy: READ_POLICY,
+    });
+    const code = new URL((await approve.json() as { redirect_to: string }).redirect_to).searchParams.get('code') ?? '';
+    const exchange = (codeVerifier: string) => form('/api/oauth/token', {
+      grant_type: 'authorization_code', code, client_id: String(client.client_id), redirect_uri: REDIRECT, code_verifier: codeVerifier,
+    });
+    expect((await exchange((await pkcePair()).verifier)).status).toBe(400);
+    // The right verifier no longer helps: the failed attempt burned the code.
+    expect((await exchange(verifier)).status).toBe(400);
+    expect(other).toMatch(/^mcc_/);
+    const reuse = await db.prepare("SELECT summary, details FROM audit_logs WHERE action = 'auth.oauth.code_reuse'").first<{ summary: string; details: string }>();
+    expect(reuse?.summary).toContain('没有需要吊销的授权');
+    expect(JSON.parse(reuse?.details ?? '{}').revoked).toBe(false);
+  });
+
+  it('leaves the code unused when the issuing transaction fails, so a retry succeeds', async () => {
+    const { json: client } = await register();
+    const { verifier, challenge } = await pkcePair();
+    const approve = await admin('/api/settings/mcp/oauth/approve', {
+      query: await authorizeQuery(String(client.client_id), challenge),
+      policy: READ_POLICY,
+    });
+    const code = new URL((await approve.json() as { redirect_to: string }).redirect_to).searchParams.get('code') ?? '';
+    const exchange = () => form('/api/oauth/token', {
+      grant_type: 'authorization_code', code, client_id: String(client.client_id), redirect_uri: REDIRECT, code_verifier: verifier,
+    });
+    const realBatch = db.batch.bind(db);
+    const spy = vi.spyOn(db, 'batch').mockImplementationOnce(async (statements) => {
+      // Run the real transaction but make its last statement fail, so the
+      // whole batch rolls back as D1 would.
+      const broken = [...statements, db.prepare('SELECT * FROM no_such_table')];
+      return realBatch(broken);
+    });
+    expect((await exchange()).status).toBe(500);
+    spy.mockRestore();
+    const state = await db.prepare('SELECT used_at, grant_id FROM oauth_codes').first<{ used_at: string | null; grant_id: number | null }>();
+    expect(state).toEqual({ used_at: null, grant_id: null });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM agent_tokens WHERE kind = 'oauth'").first('n')).toBe(0);
+    expect(await db.prepare('SELECT COUNT(*) AS n FROM oauth_tokens').first('n')).toBe(0);
+
+    const retry = await exchange();
+    expect(retry.status).toBe(200);
+    expect((await mcp((await retry.json() as { access_token: string }).access_token, 'initialize')).status).toBe(200);
+  });
+
+  it('a concurrent exchange that loses the claim issues nothing and sees the winner as reuse', async () => {
+    const { json: client } = await register();
+    const { verifier, challenge } = await pkcePair();
+    const approve = await admin('/api/settings/mcp/oauth/approve', {
+      query: await authorizeQuery(String(client.client_id), challenge),
+      policy: READ_POLICY,
+    });
+    const code = new URL((await approve.json() as { redirect_to: string }).redirect_to).searchParams.get('code') ?? '';
+    const realBatch = db.batch.bind(db);
+    vi.spyOn(db, 'batch').mockImplementationOnce(async (statements) => {
+      // Another request claims the code between our read and our batch.
+      await db.prepare("UPDATE oauth_codes SET used_at = ?, claim_id = 'winner'").bind(new Date().toISOString()).run();
+      return realBatch(statements);
+    });
+    const res = await form('/api/oauth/token', {
+      grant_type: 'authorization_code', code, client_id: String(client.client_id), redirect_uri: REDIRECT, code_verifier: verifier,
+    });
+    expect(res.status).toBe(400);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM agent_tokens WHERE kind = 'oauth'").first('n')).toBe(0);
+    expect(await db.prepare('SELECT COUNT(*) AS n FROM oauth_tokens').first('n')).toBe(0);
+  });
+
+  it('a new consent from the same client replaces its earlier grant', async () => {
+    const first = await connect();
+    const { verifier, challenge } = await pkcePair();
+    const approve = await admin('/api/settings/mcp/oauth/approve', {
+      query: await authorizeQuery(first.clientId, challenge),
+      policy: READ_POLICY,
+    });
+    const code = new URL((await approve.json() as { redirect_to: string }).redirect_to).searchParams.get('code') ?? '';
+    const res = await form('/api/oauth/token', {
+      grant_type: 'authorization_code', code, client_id: first.clientId, redirect_uri: REDIRECT, code_verifier: verifier,
+    });
+    expect(res.status).toBe(200);
+    const second = await res.json() as { access_token: string };
+    expect((await mcp(first.tokens.access_token, 'initialize')).status).toBe(401);
+    expect((await mcp(second.access_token, 'initialize')).status).toBe(200);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM agent_tokens WHERE kind = 'oauth' AND revoked_at IS NULL").first('n')).toBe(1);
+    // Other clients' grants are untouched.
+    const other = await connect();
+    expect((await mcp(second.access_token, 'initialize')).status).toBe(200);
+    expect((await mcp(other.tokens.access_token, 'initialize')).status).toBe(200);
+  });
+
   it('does not let another client redeem the code', async () => {
     const { json: client } = await register();
     const { json: other } = await register();
@@ -423,15 +626,45 @@ describe('refresh tokens', () => {
     expect((await mcp(next.access_token, 'initialize')).status).toBe(200);
   });
 
-  it('tolerates a concurrent retry within the grace window without revoking', async () => {
+  it('lets a client whose refresh response was lost retry within the grace window, a bounded number of times', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const { clientId, tokens } = await connect();
-    const first = await form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId });
-    const next = await first.json() as { access_token: string };
+    const refresh = () => form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId });
+    const first = await refresh();
+    expect(first.status).toBe(200);
+    const lost = await first.json() as { access_token: string };
     vi.setSystemTime(Date.now() + 10_000);
-    const retry = await form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId });
-    expect(retry.status).toBe(400);
-    expect((await mcp(next.access_token, 'initialize')).status).toBe(200);
+
+    const retried: Array<{ access_token: string; refresh_token: string }> = [];
+    for (let i = 0; i < REFRESH_RETRY_LIMIT; i += 1) {
+      const retry = await refresh();
+      expect(retry.status).toBe(200);
+      retried.push(await retry.json() as { access_token: string; refresh_token: string });
+    }
+    // The budget is spent: refused, but inside the window nothing is revoked.
+    expect((await refresh()).status).toBe(400);
+    expect((await mcp(lost.access_token, 'initialize')).status).toBe(200);
+    const latest = retried[retried.length - 1];
+    expect((await mcp(latest.access_token, 'initialize')).status).toBe(200);
+    const audit = await auditText();
+    expect(audit).toContain('auth.oauth.refresh_retry');
+    expect(audit).toContain('请求已拒绝');
+
+    // The successor from the last retry keeps rotating normally.
+    const onward = await form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: latest.refresh_token, client_id: clientId });
+    expect(onward.status).toBe(200);
+  });
+
+  it('leaves the refresh token unrotated when the rotation transaction fails', async () => {
+    const { clientId, tokens } = await connect();
+    const realBatch = db.batch.bind(db);
+    const spy = vi.spyOn(db, 'batch').mockImplementationOnce(async (statements) => realBatch([...statements, db.prepare('SELECT * FROM no_such_table')]));
+    const refresh = () => form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId });
+    expect((await refresh()).status).toBe(500);
+    spy.mockRestore();
+    const row = await db.prepare("SELECT rotated_at, reuse_count FROM oauth_tokens WHERE kind = 'refresh'").first<Record<string, unknown>>();
+    expect(row).toEqual({ rotated_at: null, reuse_count: 0 });
+    expect((await refresh()).status).toBe(200);
   });
 
   it('revokes the grant when an old refresh token is replayed after the grace window', async () => {
@@ -445,7 +678,9 @@ describe('refresh tokens', () => {
     expect((await mcp(next.access_token, 'initialize')).status).toBe(401);
     const after = await form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: next.refresh_token, client_id: clientId });
     expect(after.status).toBe(400);
-    expect(await auditText()).toContain('auth.oauth.refresh_reuse');
+    const reuse = await db.prepare("SELECT summary, details FROM audit_logs WHERE action = 'auth.oauth.refresh_reuse'").first<{ summary: string; details: string }>();
+    expect(reuse?.summary).toContain('已吊销');
+    expect(JSON.parse(reuse?.details ?? '{}').revoked).toBe(true);
   });
 
   it('refuses a refresh that widens the scope', async () => {
@@ -455,6 +690,23 @@ describe('refresh tokens', () => {
     });
     expect((await res.json() as { error: string }).error).toBe('invalid_scope');
   });
+
+  it('ignores scopes it does not define and may narrow, but keeps the grant otherwise', async () => {
+    const { clientId, tokens } = await connect({ ...READ_POLICY, scopes: ['mail:read', 'mail:send'], recipient_policy: 'any' });
+    let refreshToken = tokens.refresh_token;
+    const refresh = async (scope: string) => {
+      const res = await form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId, scope });
+      expect(res.status, scope).toBe(200);
+      const body = await res.json() as { refresh_token: string; scope: string };
+      refreshToken = body.refresh_token;
+      return body.scope;
+    };
+    expect(await refresh('offline_access')).toBe('mail:read mail:send');
+    expect(await refresh('')).toBe('mail:read mail:send');
+    expect(await refresh('mail:read offline_access')).toBe('mail:read');
+    // Narrowing one access token does not shrink the grant behind the refresh token.
+    expect(await refresh('mail:send')).toBe('mail:send');
+  });
 });
 
 describe('revocation', () => {
@@ -463,6 +715,33 @@ describe('revocation', () => {
     const res = await form('/api/oauth/revoke', { token: tokens.refresh_token, client_id: clientId });
     expect(res.status).toBe(200);
     expect((await mcp(tokens.access_token, 'initialize')).status).toBe(401);
+  });
+
+  it('rejects a malformed revocation request with 400, not 401', async () => {
+    // client_id in the body contradicts the Basic credentials.
+    const res = await form('/api/oauth/revoke', { token: 'mcr_x', client_id: 'mcc_a' }, {
+      Authorization: `Basic ${btoa('mcc_b:mcs_fake')}`,
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json() as { error: string }).error).toBe('invalid_request');
+  });
+
+  it('revoke-all also voids pending authorization codes', async () => {
+    const { json: client } = await register();
+    const { verifier, challenge } = await pkcePair();
+    const approve = await admin('/api/settings/mcp/oauth/approve', {
+      query: await authorizeQuery(String(client.client_id), challenge),
+      policy: READ_POLICY,
+    });
+    const code = new URL((await approve.json() as { redirect_to: string }).redirect_to).searchParams.get('code') ?? '';
+    const { tokens } = await connect();
+    expect((await admin('/api/settings/mcp/tokens/revoke-all')).status).toBe(200);
+    expect((await mcp(tokens.access_token, 'initialize')).status).toBe(401);
+    const res = await form('/api/oauth/token', {
+      grant_type: 'authorization_code', code, client_id: String(client.client_id), redirect_uri: REDIRECT, code_verifier: verifier,
+    });
+    expect(res.status).toBe(400);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM agent_tokens WHERE kind = 'oauth' AND revoked_at IS NULL").first('n')).toBe(0);
   });
 
   it('ignores revocation of another client’s token', async () => {
@@ -504,47 +783,14 @@ describe('confidential clients', () => {
   });
 });
 
-describe('client ID metadata documents (ChatGPT)', () => {
-  const CIMD_ID = 'https://chatgpt.example.test/oauth/client.json';
-
-  function stubMetadata(doc: Record<string, unknown>) {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify(doc), { headers: { 'Content-Type': 'application/json' } }));
+describe('client ID metadata documents', () => {
+  it('treats a URL client_id as unknown and never fetches it', async () => {
+    const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    return fetchMock;
-  }
-
-  it('accepts a URL client_id whose document lists the redirect', async () => {
-    const fetchMock = stubMetadata({ client_id: CIMD_ID, client_name: 'ChatGPT', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'private_key_jwt' });
     const { challenge } = await pkcePair();
-    const res = await admin('/api/settings/mcp/oauth/preview', { query: await authorizeQuery(CIMD_ID, challenge) });
-    expect(res.status).toBe(200);
-    const body = await res.json() as { client: Record<string, string> };
-    expect(body.client).toMatchObject({ source: 'metadata', client_host: 'chatgpt.example.test', client_name: 'ChatGPT' });
-    expect(fetchMock).toHaveBeenCalledOnce();
-  });
-
-  it('rejects a document whose client_id does not match its URL', async () => {
-    stubMetadata({ client_id: 'https://evil.example.test/client.json', redirect_uris: [REDIRECT] });
-    const { challenge } = await pkcePair();
-    const res = await request(`/api/oauth/authorize?${await authorizeQuery(CIMD_ID, challenge)}`);
-    expect(res.status).toBe(400);
-  });
-
-  it('rejects a redirect the document does not list', async () => {
-    stubMetadata({ client_id: CIMD_ID, redirect_uris: ['https://chatgpt.example.test/other'] });
-    const { challenge } = await pkcePair();
-    const res = await request(`/api/oauth/authorize?${await authorizeQuery(CIMD_ID, challenge)}`);
+    const res = await request(`/api/oauth/authorize?${await authorizeQuery('https://chatgpt.example.test/oauth/client.json', challenge)}`);
     expect(res.status).toBe(400);
     expect(res.headers.get('Location')).toBeNull();
-  });
-
-  it('refuses to fetch metadata from private or loopback hosts', async () => {
-    const fetchMock = stubMetadata({});
-    const { challenge } = await pkcePair();
-    for (const id of ['https://127.0.0.1/client.json', 'https://localhost/client.json', 'http://chatgpt.example.test/client.json']) {
-      const res = await request(`/api/oauth/authorize?${await authorizeQuery(id, challenge)}`);
-      expect(res.status, id).toBe(400);
-    }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -609,16 +855,53 @@ describe('static Agent Tokens: compatibility and copy', () => {
     expect((await revealed.json() as { token: string }).token).toBe(fresh.token);
   });
 
-  it('reports key_changed after ADMIN_PASSWORD rotation while the token still authenticates', async () => {
+  it('keeps copy working across an ADMIN_PASSWORD rotation', async () => {
     const { id, token } = await createStatic();
-    env = { DB: db, ADMIN_PASSWORD: 'rotated-admin-password-0002' } as unknown as Env;
+    env = { DB: db, ADMIN_PASSWORD: 'rotated-admin-password-0002', TOKEN_VAULT_KEY } as unknown as Env;
     adminToken = (await createAdminSession(db, env.ADMIN_PASSWORD)).token;
+    const reveal = await admin(`/api/settings/mcp/tokens/${id}/reveal`);
+    expect((await reveal.json() as { token: string }).token).toBe(token);
+  });
+
+  it('reports key_changed after TOKEN_VAULT_KEY rotation while the token still authenticates', async () => {
+    const { id, token } = await createStatic();
+    env = { ...env, TOKEN_VAULT_KEY: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64') } as Env;
 
     const list = await request('/api/settings/mcp', { headers: { Authorization: `Bearer ${adminToken}` } });
     expect((await list.json() as { tokens: Array<{ copy_state: string }> }).tokens[0].copy_state).toBe('key_changed');
     expect((await admin(`/api/settings/mcp/tokens/${id}/reveal`)).status).toBe(409);
     expect((await mcp(token, 'initialize')).status).toBe(200);
+    // Reissue under the new key works and leaves the original alone.
+    const reissue = await admin(`/api/settings/mcp/tokens/${id}/reissue`);
+    expect(reissue.status).toBe(201);
+    expect((await mcp(token, 'initialize')).status).toBe(200);
   });
+
+  for (const [label, key] of [['missing', undefined], ['invalid', 'too-short'], ['the admin password', ADMIN_PASSWORD]] as const) {
+    it(`fails safe when TOKEN_VAULT_KEY is ${label}: hash-only tokens, copy disabled, nothing revoked`, async () => {
+      const before = await createStatic();
+      env = { DB: db, ADMIN_PASSWORD, ...(key === undefined ? {} : { TOKEN_VAULT_KEY: key }) } as unknown as Env;
+
+      const settings = await request('/api/settings/mcp', { headers: { Authorization: `Bearer ${adminToken}` } });
+      const body = await settings.json() as { token_vault: string; tokens: Array<{ id: number; copy_state: string }> };
+      expect(body.token_vault).toBe(key === undefined ? 'missing' : 'invalid');
+      expect(body.tokens.find((t) => t.id === before.id)?.copy_state).toBe('vault_disabled');
+      const reveal = await admin(`/api/settings/mcp/tokens/${before.id}/reveal`);
+      expect(reveal.status).toBe(409);
+      expect((await reveal.json() as { error: string }).error).toContain('TOKEN_VAULT_KEY');
+      expect((await admin(`/api/settings/mcp/tokens/${before.id}/reissue`)).status).toBe(409);
+      expect((await mcp(before.token, 'initialize')).status).toBe(200);
+
+      // A token created now is shown once and stored as a hash only.
+      const created = await admin('/api/settings/mcp/tokens', READ_POLICY);
+      expect(created.status).toBe(201);
+      const fresh = await created.json() as { token: string; item: { id: number; copy_state: string } };
+      expect(fresh.item.copy_state).toBe('vault_disabled');
+      const row = await db.prepare('SELECT token_ciphertext FROM agent_tokens WHERE id = ?').bind(fresh.item.id).first<string>('token_ciphertext');
+      expect(row).toBe('');
+      expect((await mcp(fresh.token, 'initialize')).status).toBe(200);
+    });
+  }
 
   it('cannot reveal an OAuth grant or a revoked token', async () => {
     await connect();
@@ -651,7 +934,7 @@ describe('secret hygiene', () => {
 });
 
 describe('maintenance', () => {
-  it('prunes expired OAuth state but keeps live grants', async () => {
+  it('prunes expired OAuth state but keeps live grants and recently registered clients', async () => {
     const { pruneOAuthState } = await import('../src/oauth/tokens');
     vi.useFakeTimers({ toFake: ['Date'] });
     const { tokens } = await connect();
@@ -660,9 +943,21 @@ describe('maintenance', () => {
     await pruneOAuthState(db);
     const count = async (table: string) => (await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<number>('n'));
     expect(await count('oauth_codes')).toBe(0);
-    expect(await count('oauth_clients')).toBe(1);
+    // An unused registration is kept for a long idle window, not days.
+    expect(await count('oauth_clients')).toBe(2);
     // The access token expired and was removed; the refresh token is still live.
     expect(await count('oauth_tokens')).toBe(1);
     expect(tokens.refresh_token).toMatch(/^mcr_/);
+  });
+
+  it('prunes long-idle clients unless they back a live grant (ChatGPT reuses its client)', async () => {
+    const { pruneOAuthState } = await import('../src/oauth/tokens');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { clientId } = await connect({ ...READ_POLICY, expires_in_days: null });
+    await register();
+    vi.setSystemTime(Date.now() + 120 * 86_400_000);
+    await pruneOAuthState(db);
+    const ids = (await db.prepare('SELECT client_id FROM oauth_clients').all<{ client_id: string }>()).results.map((r) => r.client_id);
+    expect(ids).toEqual([clientId]);
   });
 });

@@ -72,7 +72,7 @@ pnpm run deploy -- -c wrangler.prod.toml
 
 - 配置文件必须放在仓库根目录：`main` 和 `assets` 的路径相对配置文件解析。
 - 本地配置要跟上模板的变化。模板新增的段落不会自动出现在本地配置里，漏掉时部署会成功，但功能静默失效。每次升级前与 `wrangler.toml` 对比，至少保证：
-  - `assets.run_worker_first` 包含 `"/api/*"`、`"/mcp"` 和 `"/.well-known/oauth-*"`。缺少 `/mcp` 时，Agent MCP 请求会被静态资源层拦截并返回 `405`。
+  - `assets.run_worker_first` 包含 `"/api/*"`、`"/mcp"`、`"/.well-known/oauth-*"` 和 `"/.well-known/openid-configuration"`。缺少 `/mcp` 时，Agent MCP 请求会被静态资源层拦截并返回 `405`；缺少后两项时，OAuth 发现请求会拿到控制台的 HTML，ChatGPT 无法连接。
   - 包含 `[triggers]` 的 `crons = ["*/15 * * * *"]`。缺少时，定时清理、邮件保留期和自动重试都不会运行。部署输出中应出现 `schedule: */15 * * * *`。
 - 本地配置中的 bindings 和 vars 必须与线上一致。`wrangler deploy` 以配置文件为准，缺少的 binding（例如 `send_email`）会从线上 Worker 中移除。不确定线上配置时，先用 `wrangler versions view <版本 ID> --name <Worker 名>` 查看当前版本的 bindings。
 - 登录账号能访问多个 Cloudflare 账户时，在配置中写明 `account_id`，避免部署到错误的账户。
@@ -292,7 +292,17 @@ wrangler d1 execute <数据库名> --remote --command "SELECT prefix, destinatio
 wrangler d1 time-travel info <数据库名>
 ```
 
-`0007` 为 MCP 增加 OAuth 2.1 授权和可再次复制的 Token：新建 `oauth_clients`、`oauth_codes`、`oauth_tokens` 三张表，并给 `agent_tokens` 加了几列，只新增不改动旧数据。升级前创建的 Token 只保存了哈希，无法再次复制，列表里会提示，可以按相同权限「生成可复制的新 Token」，原 Token 继续有效，确认客户端换好后再手动吊销。OAuth 端点只用到已有的 `/api/*` 和 `/.well-known/oauth-*`，用本地配置部署的实例不需要改 `run_worker_first`。
+`0007` 为 MCP 增加 OAuth 2.1 授权和可再次复制的 Token：新建 `oauth_clients`、`oauth_codes`、`oauth_tokens` 三张表，并给 `agent_tokens` 加了几列，只新增不改动旧数据。升级步骤：
+
+1. 生成一个独立的随机密钥并设为 Secret（不要复用 `ADMIN_PASSWORD`，也不要写进配置文件或 Git）：
+
+   ```bash
+   openssl rand -base64 32 | wrangler secret put TOKEN_VAULT_KEY
+   ```
+
+   用本地配置部署时加上 `-c wrangler.<实例>.toml`，或在 Cloudflare 网页的 **Settings → Variables and Secrets** 添加类型为 **Secret** 的 `TOKEN_VAULT_KEY`。这一步可以晚于部署：没配置时复制功能停用，其他功能不受影响。
+2. 用本地配置部署的实例，在 `assets.run_worker_first` 中补上 `"/.well-known/openid-configuration"`（见上方“用本地配置部署已有实例”）。
+3. 部署。升级前创建的 Token 只保存了哈希，无法再次复制，列表里会提示，可以按相同权限「生成可复制的新 Token」。原 Token 不会被自动吊销，确认客户端换好后再手动吊销。
 
 同一版本开始，`wrangler.toml` 带有每 15 分钟一次的 Cron Trigger。用本地配置部署的实例需要自行补上 `[triggers]`，见上方“用本地配置部署已有实例”。
 
@@ -309,18 +319,36 @@ wrangler d1 time-travel info <数据库名>
 ChatGPT 等云端连接器不能填写固定 API Key，改用 OAuth 2.1 连接 `/mcp`：
 
 1. 在连接器里填服务器地址 `https://<控制台域名>/mcp`，认证方式选 OAuth，Client ID / Secret 留空。
-2. 连接器读取 `/.well-known/oauth-protected-resource/mcp` 和 `/.well-known/oauth-authorization-server`，用 Client ID Metadata Document（ChatGPT）或动态注册（`/api/oauth/register`）识别自己。
+2. 连接器读取 `/.well-known/oauth-protected-resource/mcp` 和 `/.well-known/oauth-authorization-server`，再通过动态注册（DCR，`/api/oauth/register`）登记自己。ChatGPT 每个连接只注册一次，之后一直复用这个客户端。MailCast 不声明支持 Client ID Metadata Document（CIMD）：ChatGPT 在两者都支持时优先用 CIMD，而它的元数据文档拒绝来自 Worker 的请求，声明了反而连不上。
 3. 浏览器跳到 MailCast 控制台的授权页。未登录时先登录，再确认应用名称、回调域名，以及允许访问的前缀、权限和发信白名单。只授权你自己刚发起的连接。
 4. 批准后连接器拿到 1 小时有效的 Access Token 和 30 天、每次刷新都轮换的 Refresh Token。
 
 安全约束：
 
-- 只支持授权码 + PKCE（S256），授权码 5 分钟内一次有效；重复使用授权码或旧 Refresh Token 会吊销整个授权。
+- 只支持授权码 + PKCE（S256），授权码 5 分钟内一次有效；重复使用已换过 Token 的授权码会吊销整个授权。
+- Refresh Token 每次刷新都轮换。刷新响应丢失（超时、断线）时，客户端在 60 秒内用旧 Refresh Token 重试最多 2 次，仍会拿到新的一对 Token；超过 60 秒再用旧 Refresh Token，视为泄露，吊销整个授权。
+- 换取授权码和刷新 Token 都在一个 D1 事务里完成：中途失败时什么都不写，授权码或 Refresh Token 仍可重试；并发请求只有一个能成功。
+- 同一客户端重新授权（例如在 ChatGPT 里重新连接）会替换它之前的授权，授权页会提示将被替换的数量。固定 Token 和其他客户端的授权不受影响。
+- 动态注册按来源网络限流（IPv4 单个地址、IPv6 按 /64，每小时 20 次），计数存在 D1 里，多个 Worker 实例共享。注册客户端总数上限 2000，超出时淘汰最久未使用、且没有有效授权的客户端；仍在使用的客户端不会被淘汰。
+- Redirect URI 精确匹配；仅 `http://127.0.0.1`、`http://[::1]`、`http://localhost` 这类本机回调忽略端口（RFC 8252）。
+- 客户端名称由客户端自行注册，授权页会标注「名称未经验证」，请以回调域名为准。授权页不能用 Esc 或点击空白处关闭，只能明确选择「拒绝」或「授权」。
 - Access Token 绑定到本实例的 `/mcp`（RFC 8707 resource），换域名或换实例无法使用；权限只能等于或少于管理员批准的范围。
 - 无效的授权请求只显示错误页，不会跳回客户端，避免开放重定向；授权页的批准接口需要管理员会话且拒绝跨站请求。
 - 授权以「OAuth」标记出现在 Token 列表，额度、审计和「吊销全部」与普通 Token 一致，点「断开」立即失效。
 
-固定 Token 仍然可用，并且可以随时再次复制：创建时用 AES-256-GCM 加密保存一份，密钥由 `ADMIN_PASSWORD` 经 HKDF 派生，不额外占用 Secret。只拿到 D1 数据（导出、备份）无法解密。每次复制都会写入审计日志，日志里不含 Token 本身。更换 `ADMIN_PASSWORD` 后旧密文无法解密，Token 本身照常可用，列表会提示「生成可复制的新 Token」。
+固定 Token 仍然可用，并且可以随时再次复制：创建时用 AES-256-GCM 加密保存一份，密钥来自独立的 `TOKEN_VAULT_KEY` Secret（32 字节以上的随机值，base64 或 hex 编码，`openssl rand -base64 32` 生成）。不从 `ADMIN_PASSWORD` 派生：密码熵低，D1 数据一旦泄露就能离线爆破；而且改密码会让所有可复制的 Token 失效。只拿到 D1 数据（导出、备份）无法解密。每次复制都会写入审计日志，日志里不含 Token 本身。
+
+`TOKEN_VAULT_KEY` 的状态显示在「Agent 接入」的 Token 卡片上：
+
+| 状态 | 表现 |
+| --- | --- |
+| 已配置且有效 | 新建的 Token 可以随时复制 |
+| 未配置 | 新建的 Token 只显示一次、只保存哈希；已有 Token 的复制按钮隐藏。所有 Token 照常可用 |
+| 格式无效（不足 32 字节，或与 `ADMIN_PASSWORD` 相同） | 同“未配置” |
+
+`TOKEN_VAULT_KEY` 故意不写进 `wrangler.toml` 的 `[secrets] required`：列进去后，没配置这个 Secret 的实例 `wrangler deploy` 会直接失败，与“可选、缺失时停用复制”的设计冲突。线上 Worker 会照常拿到用 `wrangler secret put` 或网页设置的 Secret，不受这个列表限制；但本地 `wrangler dev` 只从 `.dev.vars` 读取列表里的键，所以本地想测试复制，需要用一份只在本地使用、在 `required` 里加上 `TOKEN_VAULT_KEY` 的配置（`wrangler.*.toml` 已被 Git 忽略）。
+
+更换 `TOKEN_VAULT_KEY` 后，用旧密钥加密的 Token 无法再复制，但仍然可以正常认证；列表会提示，可以按相同权限「生成可复制的新 Token」，再手动吊销旧 Token。改 `ADMIN_PASSWORD` 不影响复制。
 
 ### 控制台安全头
 
@@ -345,7 +373,7 @@ ChatGPT 等云端连接器不能填写固定 API Key，改用 OAuth 2.1 连接 `
 
 每 15 分钟运行一次：
 
-- 清理过期登录会话，删除 90 天前的审计日志，以及过期的 OAuth 授权码、Token 和 7 天未完成授权的动态注册客户端。
+- 清理过期登录会话，删除 90 天前的审计日志，以及过期的 OAuth 授权码、Token 和 90 天未使用且没有有效授权的动态注册客户端。
 - 按「设置 → 收件路由与保留策略」中的保留时长删除过期邮件（默认永久保留，不删除）。
 - 对首次投递临时失败的自动规则退避重试，最多共 3 次。
 - 分批回填旧邮件的信头 `From` 地址。

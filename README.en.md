@@ -54,7 +54,7 @@ A built-in Streamable HTTP MCP endpoint (`/mcp`), with one-click config for Clau
 
 Each token is scoped separately: allowed prefixes (optionally `prefix+tag` sub-addresses), read / send permissions, a recipient allowlist, and hourly and daily send caps. Tokens are masked in the list and can be copied again at any time with **Copy** or **Config**, without revoking and recreating them; every copy is audited.
 
-Cloud connectors that cannot take a fixed API key, such as ChatGPT, use OAuth 2.1: set the server URL to `https://<your-domain>/mcp`, pick OAuth, and leave the client ID and secret empty. Connecting opens the MailCast console, where the administrator chooses the prefixes and permissions to grant. The grant shows up in the token list tagged **OAuth** and can be disconnected at any time. Existing Bearer-token clients keep working unchanged.
+Cloud connectors that cannot take a fixed API key, such as ChatGPT, use OAuth 2.1: set the server URL to `https://<your-domain>/mcp`, pick OAuth, and leave the client ID and secret empty. Connecting opens the MailCast console, where the administrator chooses the prefixes and permissions to grant. The grant shows up in the token list tagged **OAuth** and can be disconnected at any time. Existing Bearer-token clients keep working unchanged. Copying a token again requires a separate `TOKEN_VAULT_KEY` secret (32+ random bytes, e.g. `openssl rand -base64 32`); without it, new tokens are shown once and copying is disabled. See [DEPLOYMENT.md](./DEPLOYMENT.md).
 
 ![Agent access page: MCP endpoint, client config and prefix-scoped tokens](./docs/images/agents.png)
 

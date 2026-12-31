@@ -54,6 +54,13 @@ oauthWellKnownRoutes.get('/oauth-authorization-server', (c) => {
   c.header('Cache-Control', 'public, max-age=300');
   return c.json(authorizationServerMetadata(c.req.url));
 });
+// ChatGPT may probe OpenID discovery too. This server is not an OpenID
+// provider, and without this route the console's SPA fallback would answer
+// with an HTML page and status 200, which a client may try to parse.
+oauthWellKnownRoutes.get('/openid-configuration', (c) => {
+  c.header('Cache-Control', 'public, max-age=300');
+  return c.json({ error: 'not_found', error_description: 'This server is not an OpenID provider; see /.well-known/oauth-authorization-server' }, 404);
+});
 
 // ---- Authorization server endpoints (/api/oauth/*) ----
 
@@ -95,7 +102,7 @@ oauthRoutes.post('/token', async (c) => {
 
   const presented = presentedClientCredentials(c.req.header('Authorization'), form);
   if (isClientError(presented)) return tokenError(c, presented.error, presented.description, presented.error === 'invalid_client' ? 401 : 400);
-  const client = await authenticateClient(c.env.DB, presented, c.req.url);
+  const client = await authenticateClient(c.env.DB, presented);
   if (isClientError(client)) return tokenError(c, 'invalid_client', client.description, 401, presented.method === 'basic');
 
   const grantType = form.get('grant_type');
@@ -128,8 +135,8 @@ oauthRoutes.post('/revoke', async (c) => {
   const form = await readForm(c);
   if (!form) return tokenError(c, 'invalid_request', 'Body must be application/x-www-form-urlencoded');
   const presented = presentedClientCredentials(c.req.header('Authorization'), form);
-  if (isClientError(presented)) return tokenError(c, presented.error, presented.description, 401);
-  const client = await authenticateClient(c.env.DB, presented, c.req.url);
+  if (isClientError(presented)) return tokenError(c, presented.error, presented.description, presented.error === 'invalid_client' ? 401 : 400);
+  const client = await authenticateClient(c.env.DB, presented);
   if (isClientError(client)) return tokenError(c, 'invalid_client', client.description, 401, presented.method === 'basic');
 
   const revoked = await revokeToken(c.env.DB, form.get('token') ?? '', client.clientId);
@@ -186,19 +193,47 @@ function tokenError(
 async function auditGrantEvent(c: OAuthContext, event: GrantEvent): Promise<void> {
   // Refreshes happen hourly per client; only the security-relevant events are kept.
   if (event.kind === 'refreshed') return;
-  const reuse = event.kind !== 'issued';
-  await safeRecordAuditLog(c.env.DB, {
-    category: 'auth',
-    action: reuse ? `auth.oauth.${event.kind}` : 'auth.oauth.token_issue',
-    status: reuse ? 'failed' : 'success',
-    actor: 'agent',
+  const base = {
+    category: 'auth' as const,
+    actor: 'agent' as const,
     targetType: 'agent_token',
     targetId: event.grantId ?? '',
-    summary: reuse
-      ? `检测到 OAuth ${event.kind === 'code_reuse' ? '授权码' : 'Refresh Token'} 被重复使用，已吊销对应授权`
-      : 'OAuth 客户端已完成授权，凭据已签发',
     details: { client_id: event.clientId },
     ipAddress: requestIp(c.req.raw),
+  };
+  if (event.kind === 'issued') {
+    const replaced = event.replacedGrants ?? 0;
+    await safeRecordAuditLog(c.env.DB, {
+      ...base,
+      action: 'auth.oauth.token_issue',
+      status: 'success',
+      summary: replaced > 0
+        ? `OAuth 客户端已重新完成授权，凭据已签发，同一客户端的 ${replaced} 个旧授权已替换`
+        : 'OAuth 客户端已完成授权，凭据已签发',
+      details: { client_id: event.clientId, replaced_grants: replaced },
+    });
+    return;
+  }
+  if (event.kind === 'refresh_retry') {
+    await safeRecordAuditLog(c.env.DB, {
+      ...base,
+      action: 'auth.oauth.refresh_retry',
+      status: 'info',
+      summary: 'OAuth 客户端在宽限期内重试了 Refresh Token（上次响应可能丢失），已重新签发凭据',
+    });
+    return;
+  }
+  const what = event.kind === 'code_reuse' ? '授权码' : 'Refresh Token';
+  // The summary must match what happened: a burned code that issued nothing,
+  // or a race inside the grace window, revokes nothing.
+  await safeRecordAuditLog(c.env.DB, {
+    ...base,
+    action: `auth.oauth.${event.kind}`,
+    status: 'failed',
+    summary: event.revoked
+      ? `检测到 OAuth ${what}被重复使用，已吊销对应授权`
+      : `OAuth ${what}被重复使用，请求已拒绝（没有需要吊销的授权）`,
+    details: { client_id: event.clientId, revoked: Boolean(event.revoked) },
   });
 }
 

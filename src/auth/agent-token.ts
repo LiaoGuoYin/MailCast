@@ -7,6 +7,7 @@ import type {
   AgentTokenSummary,
 } from '../types';
 import type { AgentPrincipal } from './principal';
+import { encodeBase64Url } from '../utils/base64url';
 import { sealedState, type TokenVault } from './token-vault';
 
 const TOKEN_PREFIX = 'mc_';
@@ -222,10 +223,12 @@ export function normalizeAgentTokenId(value: unknown): number | null {
   return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
+// vaultKeyId is the current TOKEN_VAULT_KEY's identifier, or null when the
+// vault is disabled (the Secret is missing or invalid).
 export function toAgentTokenSummary(
   row: AgentTokenRow,
   nowIso = new Date().toISOString(),
-  vaultKeyId = '',
+  vaultKeyId: string | null = null,
 ): AgentTokenSummary {
   const status: AgentTokenSummary['status'] = row.revoked_at
     ? 'revoked'
@@ -241,6 +244,9 @@ export function toAgentTokenSummary(
     copy_state: copyState(row, vaultKeyId),
     oauth_client_name: row.oauth_client_name ?? '',
     oauth_redirect_host: redirectHost(row.oauth_redirect_uri ?? ''),
+    // Only listAgentTokens computes it; elsewhere an OAuth grant is assumed
+    // connected, which is the safe reading for display.
+    oauth_connected: row.kind === 'oauth' ? row.oauth_live === undefined || Boolean(row.oauth_live) : false,
     scopes: parseStringArray<AgentScope>(row.scopes).filter((scope) => VALID_SCOPES.has(scope)),
     prefixes: parseStringArray<string>(row.prefixes),
     allow_plus_tags: Boolean(row.allow_plus_tags),
@@ -309,9 +315,10 @@ export async function createAgentToken(
     name: input.name,
     kind: 'static',
     token_hint: tokenHint,
-    copy_state: ciphertext ? 'available' : 'legacy',
+    copy_state: ciphertext ? 'available' : 'vault_disabled',
     oauth_client_name: '',
     oauth_redirect_host: '',
+    oauth_connected: false,
     scopes: input.scopes,
     prefixes: input.prefixes,
     allow_plus_tags: input.allowPlusTags,
@@ -331,17 +338,25 @@ export async function createAgentToken(
   return { token, item };
 }
 
-export async function listAgentTokens(db: D1Database, vaultKeyId = ''): Promise<AgentTokenSummary[]> {
+export async function listAgentTokens(db: D1Database, vaultKeyId: string | null = null): Promise<AgentTokenSummary[]> {
+  const nowIso = new Date().toISOString();
+  // An OAuth grant whose refresh tokens are all used up, revoked or expired
+  // can no longer mint access tokens: the client has to reconnect even though
+  // the grant itself is still active.
   const rows = await db.prepare(`
-    SELECT ${TOKEN_COLUMNS}
+    SELECT ${TOKEN_COLUMNS},
+           CASE WHEN kind = 'oauth' THEN EXISTS (
+             SELECT 1 FROM oauth_tokens t
+             WHERE t.grant_id = agent_tokens.id AND t.kind = 'refresh'
+               AND t.revoked_at IS NULL AND t.rotated_at IS NULL AND t.expires_at > ?
+           ) ELSE 0 END AS oauth_live
     FROM agent_tokens
     ORDER BY
       CASE WHEN revoked_at IS NULL THEN 0 ELSE 1 END ASC,
       created_at DESC,
       id DESC
-  `).all<AgentTokenRow>();
+  `).bind(nowIso).all<AgentTokenRow>();
 
-  const nowIso = new Date().toISOString();
   return (rows.results ?? []).map((row) => toAgentTokenSummary(row, nowIso, vaultKeyId));
 }
 
@@ -356,7 +371,7 @@ export async function getAgentTokenRow(db: D1Database, id: number): Promise<Agen
 export async function getAgentTokenById(
   db: D1Database,
   id: number,
-  vaultKeyId = '',
+  vaultKeyId: string | null = null,
 ): Promise<AgentTokenSummary | null> {
   const row = await getAgentTokenRow(db, id);
   return row ? toAgentTokenSummary(row, new Date().toISOString(), vaultKeyId) : null;
@@ -371,15 +386,15 @@ export type RevealResult =
 export async function revealAgentToken(
   db: D1Database,
   id: number,
-  vault: TokenVault,
+  vault: TokenVault | null,
 ): Promise<RevealResult> {
   const row = await getAgentTokenRow(db, id);
   if (!row) return { ok: false, status: 404, error: 'Agent Token 不存在' };
-  const item = toAgentTokenSummary(row, new Date().toISOString(), vault.keyId);
+  const item = toAgentTokenSummary(row, new Date().toISOString(), vault?.keyId ?? null);
   if (item.status !== 'active') {
     return { ok: false, status: 409, error: 'Token 已吊销或过期，无法复制' };
   }
-  if (item.copy_state !== 'available') {
+  if (item.copy_state !== 'available' || !vault) {
     return { ok: false, status: 409, error: copyUnavailableMessage(item.copy_state) };
   }
   const token = await vault.open(row.token_ciphertext, row.token_hash);
@@ -391,8 +406,9 @@ export async function revealAgentToken(
 }
 
 export function copyUnavailableMessage(state: AgentTokenSummary['copy_state']): string {
-  if (state === 'legacy') return '此 Token 创建于旧版本，只保存了哈希，无法再次显示。可以用相同权限生成一个可复制的新 Token。';
-  if (state === 'key_changed') return '管理密码已更换，无法解密此 Token（Token 本身仍然有效）。可以用相同权限生成一个可复制的新 Token。';
+  if (state === 'legacy') return '此 Token 只保存了哈希（创建于旧版本，或创建时未配置 TOKEN_VAULT_KEY），无法再次显示。可以用相同权限生成一个可复制的新 Token，原 Token 不受影响。';
+  if (state === 'key_changed') return 'TOKEN_VAULT_KEY 已更换，无法解密此 Token（Token 本身仍然有效）。可以用相同权限生成一个可复制的新 Token。';
+  if (state === 'vault_disabled') return '未配置有效的 TOKEN_VAULT_KEY，复制功能已停用（Token 本身仍然有效）。在 Cloudflare 中配置该 Secret 并重新部署后即可复制。';
   if (state === 'oauth') return 'OAuth 授权的凭据由客户端保管，无法复制。';
   return 'Token 无法复制';
 }
@@ -403,8 +419,10 @@ export function copyUnavailableMessage(state: AgentTokenSummary['copy_state']): 
 export async function reissueAgentToken(
   db: D1Database,
   id: number,
-  vault: TokenVault,
+  vault: TokenVault | null,
 ): Promise<{ ok: true; created: CreatedAgentToken; source: AgentTokenSummary } | { ok: false; status: 404 | 409; error: string }> {
+  // Reissuing without a vault would only produce another uncopyable token.
+  if (!vault) return { ok: false, status: 409, error: copyUnavailableMessage('vault_disabled') };
   const row = await getAgentTokenRow(db, id);
   if (!row) return { ok: false, status: 404, error: 'Agent Token 不存在' };
   const source = toAgentTokenSummary(row, new Date().toISOString(), vault.keyId);
@@ -433,25 +451,31 @@ export interface OAuthGrantClient {
 
 // An approved OAuth consent becomes an agent_tokens row so it shares the
 // static tokens' policy enforcement, quotas, audit trail and revoke buttons.
-// Its token_hash is random and prefixed so no presented bearer can match it.
-export async function createOAuthGrant(
+// Its token_hash is a random `oauth:` placeholder so no presented bearer can
+// match it; the caller picks it, so later statements in the same batch can
+// find the new row without knowing its id.
+//
+// Returns a statement rather than running it: the code exchange inserts the
+// grant in one batch with the code claim and the tokens, and `guardSql` makes
+// the insert a no-op unless that batch's claim succeeded.
+export function oauthGrantInsertStatement(
   db: D1Database,
   input: CreateAgentTokenInput,
   client: OAuthGrantClient,
-  now = new Date(),
-): Promise<number> {
-  const nowIso = now.toISOString();
-  const placeholderHash = `oauth:${encodeBase64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
-  const result = await db.prepare(`
+  options: { placeholderHash: string; now: Date; guardSql: string; guardBinds: unknown[] },
+): D1PreparedStatement {
+  const nowIso = options.now.toISOString();
+  return db.prepare(`
     INSERT INTO agent_tokens
       (name, kind, token_hash, token_hint, scopes, prefixes, allow_plus_tags,
        recipient_policy, recipient_allowlist, send_limit_hour, send_limit_day,
        expires_at, revoked_at, last_used_at, last_used_ip, created_at, updated_at,
        token_ciphertext, oauth_client_id, oauth_client_name, oauth_redirect_uri)
-    VALUES (?, 'oauth', ?, 'OAuth', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?, ?, '', ?, ?, ?)
+    SELECT ?, 'oauth', ?, 'OAuth', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?, ?, '', ?, ?, ?
+    WHERE ${options.guardSql}
   `).bind(
     input.name,
-    placeholderHash,
+    options.placeholderHash,
     JSON.stringify(input.scopes),
     JSON.stringify(input.prefixes),
     input.allowPlusTags ? 1 : 0,
@@ -459,14 +483,18 @@ export async function createOAuthGrant(
     JSON.stringify(input.recipientAllowlist),
     input.sendLimitHour,
     input.sendLimitDay,
-    expiresAtFor(input, now),
+    expiresAtFor(input, options.now),
     nowIso,
     nowIso,
     client.clientId.slice(0, 512),
     client.clientName.slice(0, 120),
     client.redirectUri.slice(0, 512),
-  ).run();
-  return Number(result.meta.last_row_id);
+    ...options.guardBinds,
+  );
+}
+
+export function oauthGrantPlaceholderHash(): string {
+  return `oauth:${encodeBase64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
 }
 
 export function principalFromRow(row: AgentTokenRow, scopeLimit?: AgentScope[]): AgentPrincipal {
@@ -534,16 +562,23 @@ export async function revokeAgentToken(db: D1Database, id: number): Promise<bool
 
 export async function revokeAllAgentTokens(db: D1Database): Promise<number> {
   const nowIso = new Date().toISOString();
-  const result = await db.prepare(`
-    UPDATE agent_tokens
-    SET revoked_at = ?, updated_at = ?
-    WHERE revoked_at IS NULL
-  `).bind(nowIso, nowIso).run();
+  const [result] = await db.batch([
+    db.prepare(`
+      UPDATE agent_tokens
+      SET revoked_at = ?, updated_at = ?
+      WHERE revoked_at IS NULL
+    `).bind(nowIso, nowIso),
+    db.prepare('UPDATE oauth_tokens SET revoked_at = ? WHERE revoked_at IS NULL').bind(nowIso),
+    // An approved but not yet exchanged code would otherwise create a fresh
+    // grant right after the administrator revoked everything.
+    db.prepare('DELETE FROM oauth_codes WHERE used_at IS NULL'),
+  ]);
   return Number(result.meta.changes ?? 0);
 }
 
-function copyState(row: AgentTokenRow, vaultKeyId: string): AgentTokenSummary['copy_state'] {
+function copyState(row: AgentTokenRow, vaultKeyId: string | null): AgentTokenSummary['copy_state'] {
   if (row.kind === 'oauth') return 'oauth';
+  if (vaultKeyId === null) return 'vault_disabled';
   const state = sealedState(row.token_ciphertext ?? '', vaultKeyId);
   if (state === 'missing') return 'legacy';
   return state;
@@ -584,8 +619,3 @@ function parseStringArray<T extends string>(raw: string): T[] {
   }
 }
 
-function encodeBase64Url(value: Uint8Array): string {
-  let binary = '';
-  for (const byte of value) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}

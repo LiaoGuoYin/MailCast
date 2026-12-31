@@ -85,9 +85,11 @@ function fakeAdminDb() {
       };
       return stmt;
     }),
+    // Like D1, a batch returns one result per statement.
     batch: vi.fn(async (stmts: Array<{ run: () => Promise<unknown> }>) => {
-      for (const s of stmts) await s.run();
-      return [];
+      const results: unknown[] = [];
+      for (const s of stmts) results.push(await s.run());
+      return results;
     }),
   };
 
