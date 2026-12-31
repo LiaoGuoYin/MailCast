@@ -1,7 +1,6 @@
 import PostalMime from 'postal-mime';
 import { normalizeEmailDetail } from './api/emails';
 import { safeRecordAuditLog } from './audit';
-import { pruneOAuthState } from './oauth/tokens';
 import {
   claimDownstreamRetry,
   deliverStoredDownstream,
@@ -183,10 +182,6 @@ async function backfillLegacyHeaderFrom(db: D1Database): Promise<void> {
 export async function runScheduledMaintenance(env: Env): Promise<void> {
   await pruneExpiredSessionsAndLogs(env.DB).catch((error) => {
     console.error('scheduled session/log prune failed:', error);
-  });
-
-  await pruneOAuthState(env.DB).catch((error) => {
-    console.error('scheduled oauth prune failed:', error);
   });
 
   const routingSettings = await getRoutingAndRetentionSettings(env.DB).catch(() => null);

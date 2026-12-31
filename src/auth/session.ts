@@ -1,5 +1,3 @@
-import { encodeBase64Url } from '../utils/base64url';
-
 const SESSION_BYTES = 32;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -90,3 +88,8 @@ async function newSession(password: string): Promise<{
   };
 }
 
+function encodeBase64Url(value: Uint8Array): string {
+  let binary = '';
+  for (const byte of value) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}

@@ -1,135 +1,115 @@
-import { Hono, type Context } from 'hono';
-import { requestIp, safeRecordAuditLog } from '../audit';
-import { parseCreateAgentTokenInput } from '../auth/agent-token';
 import {
-  authorizationResponseUrl,
-  validateAuthorizationRequest,
-  type AuthorizationRequest,
-} from '../oauth/authorize';
-import { touchClient } from '../oauth/clients';
-import { OAUTH_SCOPES } from '../oauth/config';
-import { issueAuthorizationCode } from '../oauth/tokens';
+  AuthorizationError,
+  authorizationErrorRedirect,
+  type AuthRequest,
+  type ClientInfo,
+} from '@cloudflare/workers-oauth-provider';
+import { Hono } from 'hono';
+import { requestIp, safeRecordAuditLog } from '../audit';
+import { createPendingOAuthGrant, parseCreateAgentTokenInput } from '../auth/agent-token';
+import { authorizationServer, CONSENT_PATH, mcpResource, OAUTH_SCOPES, OAUTH_USER_ID } from '../oauth';
 import { getMcpSettings } from '../settings';
-import type { Env } from '../types';
+import type { AgentScope, Env } from '../types';
 
-// Console-side half of the authorization endpoint. Mounted behind the admin
-// session middleware, so only a signed-in administrator can approve, and the
-// /api/* same-origin check blocks cross-site posts.
-export const oauthConsentRoutes = new Hono<{ Bindings: Env }>();
-
-async function readRequest(c: Context<{ Bindings: Env }>) {
-  const body = await c.req.json<{ query?: unknown; policy?: unknown }>().catch(() => null);
-  const query = typeof body?.query === 'string' ? body.query.replace(/^\?/, '') : '';
-  const validation = await validateAuthorizationRequest(c.env.DB, new URLSearchParams(query), c.req.url);
-  return { body, validation };
-}
-
-// Every client is self-registered, so its name is unverified; the redirect
-// host is the one fact the console can show that the client cannot fake,
-// since the code is only ever delivered there.
-function describeClient(request: AuthorizationRequest) {
-  const { client } = request;
-  return {
-    client_id: client.clientId,
-    client_name: client.clientName,
-    client_uri: client.clientUri,
-    redirect_uri: request.redirectUri,
-    redirect_host: new URL(request.redirectUri).host,
+// Backs the console's consent page. Mounted behind the admin session and the
+// /api/* same-origin check, so only a signed-in administrator can approve.
+type ConsentBindings = {
+  Bindings: Env;
+  Variables: {
+    policy: unknown;
+    request: AuthRequest;
+    client: ClientInfo;
+    redirectHost: string;
+    requestedScopes: AgentScope[];
   };
-}
+};
+export const oauthConsentRoutes = new Hono<ConsentBindings>();
+
+// Every action re-validates the original authorization query, so the page
+// cannot be used to approve anything the client did not ask for.
+oauthConsentRoutes.use('*', async (c, next) => {
+  const body = await c.req.json<{ query?: unknown; policy?: unknown }>().catch(() => null);
+  const url = new URL(CONSENT_PATH, c.req.url);
+  url.search = typeof body?.query === 'string' ? body.query : '';
+  try {
+    const api = authorizationServer(c.req.url, c.env).getOAuthApi(c.env);
+    const request = await api.parseAuthRequest(new Request(url));
+    // The library requires PKCE only from public clients; OAuth 2.1 requires it from all.
+    if (!request.codeChallenge) {
+      return c.json({ error: '授权请求缺少 PKCE（code_challenge）' }, 400);
+    }
+    const client = await api.lookupClient(request.clientId);
+    if (!client) return c.json({ error: '未知的 OAuth 客户端' }, 400);
+    // Scopes this server does not know (such as offline_access) are ignored.
+    const requestedScopes = request.scope.length > 0
+      ? OAUTH_SCOPES.filter((scope) => request.scope.includes(scope))
+      : OAUTH_SCOPES;
+    if (requestedScopes.length === 0) return c.json({ error: '客户端请求的权限均不受支持' }, 400);
+    c.set('policy', body?.policy);
+    c.set('request', request);
+    c.set('requestedScopes', requestedScopes);
+    c.set('client', client);
+    // Native-app schemes such as com.example.app:/callback have no host.
+    c.set('redirectHost', new URL(request.redirectUri).host || request.redirectUri);
+  } catch (error) {
+    if (!(error instanceof AuthorizationError)) throw error;
+    // Shown in the console, never redirected: the request is not trusted yet.
+    return c.json({ error: error.description }, 400);
+  }
+  await next();
+});
 
 oauthConsentRoutes.post('/preview', async (c) => {
-  const { validation } = await readRequest(c);
-  if (!validation.ok) {
-    return c.json({ error: validation.description, code: validation.error }, 400);
-  }
-  const { request } = validation;
-  const [settings, existing] = await Promise.all([
-    getMcpSettings(c.env.DB),
-    c.env.DB.prepare(`
-      SELECT COUNT(*) AS count FROM agent_tokens
-      WHERE kind = 'oauth' AND oauth_client_id = ? AND revoked_at IS NULL
-        AND (expires_at IS NULL OR expires_at > ?)
-    `).bind(request.client.clientId, new Date().toISOString()).first<{ count: number }>(),
-  ]);
+  const request = c.get('request');
   return c.json({
-    client: describeClient(request),
-    requested_scopes: request.requestedScopes.length > 0
-      ? request.requestedScopes
-      : [...OAUTH_SCOPES],
-    scopes_requested: request.requestedScopes.length > 0,
-    // Approving replaces these when the client exchanges its new code.
-    existing_grants: existing?.count ?? 0,
-    resource: request.resource,
-    mcp_enabled: settings.enabled,
+    client: {
+      client_id: request.clientId,
+      client_name: c.get('client').clientName ?? '',
+      // Names are self-reported. The redirect host is where the code really goes.
+      redirect_host: c.get('redirectHost'),
+      redirect_uri: request.redirectUri,
+    },
+    requested_scopes: c.get('requestedScopes'),
+    scopes_requested: request.scope.length > 0,
+    resource: mcpResource(c.req.url),
+    mcp_enabled: (await getMcpSettings(c.env.DB)).enabled,
   });
 });
 
 oauthConsentRoutes.post('/approve', async (c) => {
-  const { body, validation } = await readRequest(c);
-  if (!validation.ok) {
-    return c.json({ error: validation.description, code: validation.error }, 400);
-  }
-  const parsed = parseCreateAgentTokenInput(body?.policy);
+  const parsed = parseCreateAgentTokenInput(c.get('policy'));
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
-
-  const { request } = validation;
+  const policy = parsed.data;
+  const request = c.get('request');
   // The administrator may grant less than the client asked for, never more.
-  if (request.requestedScopes.length > 0
-    && parsed.data.scopes.some((scope) => !request.requestedScopes.includes(scope))) {
+  if (policy.scopes.some((scope) => !c.get('requestedScopes').includes(scope))) {
     return c.json({ error: '授予的权限不能超出客户端请求的范围' }, 400);
   }
 
-  const code = await issueAuthorizationCode(c.env.DB, request, parsed.data);
-  // An approved client is in use: keep it out of the idle-client pruning.
-  await touchClient(c.env.DB, request.client.clientId, new Date().toISOString());
+  const grant = await createPendingOAuthGrant(c.env.DB, policy, request.clientId);
+  const { redirectTo } = await authorizationServer(c.req.url, c.env).getOAuthApi(c.env).completeAuthorization({
+    request, userId: OAUTH_USER_ID, scope: policy.scopes, metadata: null, props: { grant },
+  });
   await safeRecordAuditLog(c.env.DB, {
     category: 'auth',
     action: 'auth.oauth.approve',
     status: 'success',
     actor: 'admin',
     targetType: 'oauth_client',
-    targetId: request.client.clientId,
-    summary: `已授权 OAuth 客户端「${parsed.data.name}」访问 MCP`,
+    targetId: request.clientId,
+    summary: `已授权 OAuth 客户端「${policy.name}」访问 MCP`,
     details: {
-      client_id: request.client.clientId,
-      redirect_host: new URL(request.redirectUri).host,
-      scopes: parsed.data.scopes,
-      prefixes: parsed.data.prefixes,
-      recipient_policy: parsed.data.recipientPolicy,
-      expires_in_days: parsed.data.expiresInDays,
+      redirect_host: c.get('redirectHost'),
+      scopes: policy.scopes,
+      prefixes: policy.prefixes,
+      recipient_policy: policy.recipientPolicy,
+      expires_in_days: policy.expiresInDays,
     },
     ipAddress: requestIp(c.req.raw),
   });
-
-  return c.json({
-    redirect_to: authorizationResponseUrl(request.redirectUri, c.req.url, { code }, request.state),
-  });
+  return c.json({ redirect_to: redirectTo });
 });
 
-oauthConsentRoutes.post('/deny', async (c) => {
-  const { validation } = await readRequest(c);
-  if (!validation.ok) {
-    return c.json({ error: validation.description, code: validation.error }, 400);
-  }
-  const { request } = validation;
-  await safeRecordAuditLog(c.env.DB, {
-    category: 'auth',
-    action: 'auth.oauth.deny',
-    status: 'info',
-    actor: 'admin',
-    targetType: 'oauth_client',
-    targetId: request.client.clientId,
-    summary: '已拒绝 OAuth 客户端的授权请求',
-    details: { client_id: request.client.clientId, redirect_host: new URL(request.redirectUri).host },
-    ipAddress: requestIp(c.req.raw),
-  });
-  return c.json({
-    redirect_to: authorizationResponseUrl(
-      request.redirectUri,
-      c.req.url,
-      { error: 'access_denied', error_description: 'The administrator denied the request' },
-      request.state,
-    ),
-  });
-});
+oauthConsentRoutes.post('/deny', (c) => c.json({
+  redirect_to: authorizationErrorRedirect(c.get('request'), 'access_denied', 'The administrator denied the request'),
+}));

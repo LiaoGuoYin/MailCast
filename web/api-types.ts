@@ -328,15 +328,7 @@ export interface AgentTokenSummary {
   name: string;
   kind: 'static' | 'oauth';
   token_hint: string;
-  // available: the console can copy it again. legacy: hash only (created
-  // before 0007 or while TOKEN_VAULT_KEY was unset). key_changed: sealed under
-  // a previous TOKEN_VAULT_KEY. vault_disabled: no usable TOKEN_VAULT_KEY now.
-  // oauth: an OAuth grant, whose credentials the client holds.
-  copy_state: 'available' | 'legacy' | 'key_changed' | 'vault_disabled' | 'oauth';
-  oauth_client_name: string;
-  oauth_redirect_host: string;
-  // OAuth grants only: false once the client can no longer refresh.
-  oauth_connected: boolean;
+  copyable: boolean;
   scopes: AgentScope[];
   prefixes: string[];
   allow_plus_tags: boolean;
@@ -368,14 +360,14 @@ export interface McpAdminResponse {
     receive_domain: string;
   };
   endpoint_path: string;
-  // TOKEN_VAULT_KEY state: copying static tokens works only when 'ready'.
+  // TOKEN_VAULT_KEY state: static tokens can be copied again only when 'ready'.
   token_vault: 'ready' | 'missing' | 'invalid';
   usage: {
     instance_day_used: number;
   };
 }
 
-// POST /settings/mcp/tokens, /tokens/:id/reveal, /tokens/:id/reissue
+// POST /settings/mcp/tokens, /settings/mcp/tokens/:id/reveal
 export interface CreatedAgentTokenResponse {
   token: string;
   item: AgentTokenSummary;
@@ -386,21 +378,17 @@ export interface OAuthConsentPreview {
   client: {
     client_id: string;
     client_name: string;
-    client_uri: string;
     redirect_uri: string;
     redirect_host: string;
   };
+  // Every scope when the client named none; scopes_requested tells the two apart.
   requested_scopes: AgentScope[];
-  // False when the client asked for no scope this server knows (or none at
-  // all), so the administrator is choosing on the client's behalf.
   scopes_requested: boolean;
-  // Active grants this client already holds; approving replaces them.
-  existing_grants: number;
   resource: string;
   mcp_enabled: boolean;
 }
 
-// POST /settings/mcp/oauth/approve, /deny
+// POST /settings/mcp/oauth/approve, /settings/mcp/oauth/deny
 export interface OAuthDecisionResponse {
   redirect_to: string;
 }

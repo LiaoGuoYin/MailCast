@@ -6,7 +6,6 @@ import {
   listAgentTokens,
   normalizeAgentTokenId,
   parseCreateAgentTokenInput,
-  reissueAgentToken,
   revealAgentToken,
   revokeAgentToken,
   revokeAllAgentTokens,
@@ -28,11 +27,11 @@ import type { Env } from '../types';
 export const mcpAdminRoutes = new Hono<{ Bindings: Env }>();
 
 mcpAdminRoutes.get('/', async (c) => {
-  const vault = await getTokenVault(c.env);
+  const { status: vaultStatus, vault } = await getTokenVault(c.env);
   const [settings, tokens, knownPrefixes, senderConfig, latestToAddr, instanceDayUsed] =
     await Promise.all([
       getMcpSettings(c.env.DB),
-      listAgentTokens(c.env.DB, vault.vault?.keyId ?? null),
+      listAgentTokens(c.env.DB, vault),
       listKnownPrefixes(c.env.DB),
       getEmailSenderConfig(c.env.DB, c.env.EMAIL_FROM_ADDRESS),
       latestReceivingAddress(c.env.DB),
@@ -45,14 +44,13 @@ mcpAdminRoutes.get('/', async (c) => {
   return c.json({
     settings,
     tokens,
+    token_vault: vaultStatus,
     known_prefixes: knownPrefixes,
     domains: {
       send_domain: sendDomain,
       receive_domain: receiveDomain,
     },
     endpoint_path: '/mcp',
-    // Lets the console explain why copy is unavailable without exposing the key.
-    token_vault: vault.status,
     usage: {
       instance_day_used: instanceDayUsed,
     },
@@ -105,8 +103,6 @@ mcpAdminRoutes.post('/tokens', async (c) => {
     return c.json({ error: parsed.error }, 400);
   }
 
-  // Without a vault the token is still created, shown once and stored as a
-  // hash only, so a missing Secret never blocks issuing tokens.
   const { vault } = await getTokenVault(c.env);
   const created = await createAgentToken(c.env.DB, parsed.data, vault);
 
@@ -149,6 +145,31 @@ mcpAdminRoutes.post('/tokens/revoke-all', async (c) => {
   return c.json({ success: true, revoked_count: revokedCount });
 });
 
+mcpAdminRoutes.post('/tokens/:id/reveal', async (c) => {
+  const id = normalizeAgentTokenId(c.req.param('id'));
+  if (id === null) {
+    return c.json({ error: '无效的 Token ID' }, 400);
+  }
+
+  const { vault } = await getTokenVault(c.env);
+  const revealed = await revealAgentToken(c.env.DB, id, vault);
+  if (!revealed) {
+    return c.json({ error: '该 Token 无法再次复制，请新建一个；原 Token 继续有效' }, 409);
+  }
+
+  await safeRecordAuditLog(c.env.DB, {
+    category: 'auth',
+    action: 'auth.agent_token.reveal',
+    status: 'success',
+    actor: 'admin',
+    targetType: 'agent_token',
+    targetId: id,
+    summary: `已读取 Agent Token「${revealed.item.name}」用于复制`,
+    ipAddress: requestIp(c.req.raw),
+  });
+  return c.json(revealed);
+});
+
 mcpAdminRoutes.post('/tokens/:id/revoke', async (c) => {
   const id = normalizeAgentTokenId(c.req.param('id'));
   if (id === null) {
@@ -174,56 +195,4 @@ mcpAdminRoutes.post('/tokens/:id/revoke', async (c) => {
   });
 
   return c.json({ success: true });
-});
-
-// Returns the plaintext of a copyable static token so the console can copy
-// it or fill it into a config snippet. Every reveal is audited; the audit
-// entry and logs never contain the token itself.
-mcpAdminRoutes.post('/tokens/:id/reveal', async (c) => {
-  const id = normalizeAgentTokenId(c.req.param('id'));
-  if (id === null) {
-    return c.json({ error: '无效的 Token ID' }, 400);
-  }
-  const result = await revealAgentToken(c.env.DB, id, (await getTokenVault(c.env)).vault);
-  if (!result.ok) {
-    return c.json({ error: result.error }, result.status);
-  }
-  await safeRecordAuditLog(c.env.DB, {
-    category: 'auth',
-    action: 'auth.agent_token.reveal',
-    status: 'success',
-    actor: 'admin',
-    targetType: 'agent_token',
-    targetId: id,
-    summary: `已在控制台复制 Agent Token「${result.item.name}」`,
-    details: { name: result.item.name },
-    ipAddress: requestIp(c.req.raw),
-  });
-  return c.json({ token: result.token, item: result.item });
-});
-
-// For tokens that cannot be copied (hash only, or sealed under a previous
-// TOKEN_VAULT_KEY): issue a copyable token with the same policy and
-// expiry. The original keeps working until the administrator revokes it.
-mcpAdminRoutes.post('/tokens/:id/reissue', async (c) => {
-  const id = normalizeAgentTokenId(c.req.param('id'));
-  if (id === null) {
-    return c.json({ error: '无效的 Token ID' }, 400);
-  }
-  const result = await reissueAgentToken(c.env.DB, id, (await getTokenVault(c.env)).vault);
-  if (!result.ok) {
-    return c.json({ error: result.error }, result.status);
-  }
-  await safeRecordAuditLog(c.env.DB, {
-    category: 'auth',
-    action: 'auth.agent_token.reissue',
-    status: 'success',
-    actor: 'admin',
-    targetType: 'agent_token',
-    targetId: result.created.item.id,
-    summary: `已按「${result.source.name}」的权限生成可复制的新 Agent Token（原 Token 未吊销）`,
-    details: { source_id: result.source.id, name: result.created.item.name },
-    ipAddress: requestIp(c.req.raw),
-  });
-  return c.json(result.created, 201);
 });

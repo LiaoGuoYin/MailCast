@@ -1,9 +1,4 @@
 # Copy to .dev.vars for local development. The Deploy to Cloudflare form also
 # reads this file to know which secrets to ask for.
 ADMIN_PASSWORD="change-me-8-to-256-chars"
-# Optional: enables copying Agent Tokens again. Generate your own with
-# `openssl rand -base64 32` and add it as TOKEN_VAULT_KEY="..."; never reuse
-# ADMIN_PASSWORD. Left out here so the deploy form does not require it.
-# wrangler.toml declares [secrets] required = ["ADMIN_PASSWORD"], so wrangler
-# dev only loads that key from this file. To try copying locally, use a
-# local-only config that also lists TOKEN_VAULT_KEY under [secrets] required.
+# Optional: TOKEN_VAULT_KEY lets the console copy Agent Tokens again. See DEPLOYMENT.md.

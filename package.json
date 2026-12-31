@@ -17,6 +17,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@cloudflare/workers-oauth-provider": "^1.5.0",
     "hono": "^4.12.25",
     "postal-mime": "^2.4.0"
   },
@@ -35,6 +36,9 @@
       },
       "DB": {
         "description": "保存邮件、路由规则和设置的 D1 数据库，保留默认即可，部署时会自动建表。"
+      },
+      "OAUTH_KV": {
+        "description": "保存 MCP OAuth 客户端和令牌状态的 KV 命名空间，保留默认即可。"
       },
       "AI": {
         "description": "可选，用于从邮件中提取验证码；不使用该功能不会产生费用。"

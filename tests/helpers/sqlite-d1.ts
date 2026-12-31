@@ -46,11 +46,6 @@ class Statement {
     return { results: rows, success: true, meta: {} };
   }
 
-  async raw<T>() {
-    const stmt = this.db.prepare(this.sql);
-    return stmt.all(...this.params).map((row) => Object.values(row as object)) as T[];
-  }
-
   async run() {
     return this.runSync();
   }
@@ -94,16 +89,6 @@ export function createSqliteD1(): SqliteD1 {
         sqlite.exec('ROLLBACK');
         throw error;
       }
-    },
-    async exec(sql: string) {
-      sqlite.exec(sql);
-      return { count: 0, duration: 0 };
-    },
-    withSession() {
-      return db;
-    },
-    dump() {
-      throw new Error('not supported');
     },
   };
   return db as unknown as SqliteD1;

@@ -3,12 +3,12 @@ import { normalizeSenderPrefix, validateSenderPrefix } from '../email/outbound';
 import type {
   AgentRecipientPolicy,
   AgentScope,
+  AgentTokenKind,
   AgentTokenRow,
   AgentTokenSummary,
 } from '../types';
 import type { AgentPrincipal } from './principal';
-import { encodeBase64Url } from '../utils/base64url';
-import { sealedState, type TokenVault } from './token-vault';
+import type { TokenVault } from './token-vault';
 
 const TOKEN_PREFIX = 'mc_';
 const TOKEN_BYTES = 32;
@@ -25,18 +25,6 @@ const LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 
 const VALID_SCOPES: ReadonlySet<AgentScope> = new Set(['mail:read', 'mail:send']);
 const encoder = new TextEncoder();
-
-// Every query reads the same columns so toAgentTokenSummary always gets a full row.
-const TOKEN_COLUMNS = `
-  id, name, kind, token_hash, token_hint, token_ciphertext, oauth_client_id, oauth_client_name,
-  oauth_redirect_uri, scopes, prefixes, allow_plus_tags, recipient_policy, recipient_allowlist,
-  send_limit_hour, send_limit_day, expires_at, revoked_at, last_used_at, last_used_ip,
-  created_at, updated_at`;
-
-// The same column list qualified with a table alias, for joins.
-export function agentTokenColumns(alias: string): string {
-  return TOKEN_COLUMNS.split(',').map((column) => `${alias}.${column.trim()}`).join(', ');
-}
 
 export interface CreateAgentTokenInput {
   name: string;
@@ -223,12 +211,10 @@ export function normalizeAgentTokenId(value: unknown): number | null {
   return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
-// vaultKeyId is the current TOKEN_VAULT_KEY's identifier, or null when the
-// vault is disabled (the Secret is missing or invalid).
 export function toAgentTokenSummary(
   row: AgentTokenRow,
   nowIso = new Date().toISOString(),
-  vaultKeyId: string | null = null,
+  vault: TokenVault | null = null,
 ): AgentTokenSummary {
   const status: AgentTokenSummary['status'] = row.revoked_at
     ? 'revoked'
@@ -241,12 +227,7 @@ export function toAgentTokenSummary(
     name: row.name,
     kind: row.kind,
     token_hint: row.token_hint,
-    copy_state: copyState(row, vaultKeyId),
-    oauth_client_name: row.oauth_client_name ?? '',
-    oauth_redirect_host: redirectHost(row.oauth_redirect_uri ?? ''),
-    // Only listAgentTokens computes it; elsewhere an OAuth grant is assumed
-    // connected, which is the safe reading for display.
-    oauth_connected: row.kind === 'oauth' ? row.oauth_live === undefined || Boolean(row.oauth_live) : false,
+    copyable: status === 'active' && Boolean(vault?.canOpen(row.token_ciphertext)),
     scopes: parseStringArray<AgentScope>(row.scopes).filter((scope) => VALID_SCOPES.has(scope)),
     prefixes: parseStringArray<string>(row.prefixes),
     allow_plus_tags: Boolean(row.allow_plus_tags),
@@ -264,38 +245,26 @@ export function toAgentTokenSummary(
   };
 }
 
-function expiresAtFor(input: CreateAgentTokenInput, now: Date): string | null {
-  return input.expiresInDays === null
-    ? null
-    : new Date(now.getTime() + input.expiresInDays * 24 * 60 * 60 * 1000).toISOString();
-}
-
-export async function createAgentToken(
+function insertStatement(
   db: D1Database,
   input: CreateAgentTokenInput,
-  vault: TokenVault | null,
-  options: { expiresAt?: string | null } = {},
-): Promise<CreatedAgentToken> {
-  const token = generateAgentToken();
-  const tokenHash = await hashAgentToken(token);
-  const tokenHint = agentTokenHint(token);
-  // Bound to the row's hash so a sealed value cannot be swapped onto another row.
-  const ciphertext = vault ? await vault.seal(token, tokenHash) : '';
-  const now = new Date();
+  credential: { kind: AgentTokenKind; hash: string; hint: string; ciphertext?: string; oauthClientId?: string },
+  now: Date,
+): { statement: D1PreparedStatement; expiresAt: string | null } {
   const nowIso = now.toISOString();
-  const expiresAt = options.expiresAt !== undefined ? options.expiresAt : expiresAtFor(input, now);
-
-  const result = await db.prepare(`
+  const expiresAt = input.expiresInDays === null
+    ? null
+    : new Date(now.getTime() + input.expiresInDays * 24 * 60 * 60 * 1000).toISOString();
+  const statement = db.prepare(`
     INSERT INTO agent_tokens
-      (name, kind, token_hash, token_hint, scopes, prefixes, allow_plus_tags,
+      (name, token_hash, token_hint, scopes, prefixes, allow_plus_tags,
        recipient_policy, recipient_allowlist, send_limit_hour, send_limit_day,
-       expires_at, revoked_at, last_used_at, last_used_ip, created_at, updated_at,
-       token_ciphertext)
-    VALUES (?, 'static', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?, ?, ?)
+       expires_at, created_at, updated_at, kind, token_ciphertext, oauth_client_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).bind(
     input.name,
-    tokenHash,
-    tokenHint,
+    credential.hash,
+    credential.hint,
     JSON.stringify(input.scopes),
     JSON.stringify(input.prefixes),
     input.allowPlusTags ? 1 : 0,
@@ -306,8 +275,28 @@ export async function createAgentToken(
     expiresAt,
     nowIso,
     nowIso,
-    ciphertext,
-  ).run();
+    credential.kind,
+    credential.ciphertext ?? '',
+    credential.oauthClientId ?? '',
+  );
+  return { statement, expiresAt };
+}
+
+export async function createAgentToken(
+  db: D1Database,
+  input: CreateAgentTokenInput,
+  vault: TokenVault | null = null,
+): Promise<CreatedAgentToken> {
+  const token = generateAgentToken();
+  const tokenHash = await hashAgentToken(token);
+  const tokenHint = agentTokenHint(token);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const ciphertext = await vault?.seal(token, tokenHash);
+  const { statement, expiresAt } = insertStatement(
+    db, input, { kind: 'static', hash: tokenHash, hint: tokenHint, ciphertext }, now,
+  );
+  const result = await statement.run();
 
   const id = Number(result.meta.last_row_id);
   const item: AgentTokenSummary = {
@@ -315,10 +304,7 @@ export async function createAgentToken(
     name: input.name,
     kind: 'static',
     token_hint: tokenHint,
-    copy_state: ciphertext ? 'available' : 'vault_disabled',
-    oauth_client_name: '',
-    oauth_redirect_host: '',
-    oauth_connected: false,
+    copyable: Boolean(ciphertext),
     scopes: input.scopes,
     prefixes: input.prefixes,
     allow_plus_tags: input.allowPlusTags,
@@ -338,180 +324,103 @@ export async function createAgentToken(
   return { token, item };
 }
 
-export async function listAgentTokens(db: D1Database, vaultKeyId: string | null = null): Promise<AgentTokenSummary[]> {
+// An OAuth grant starts as a pending row when the administrator approves it and
+// becomes usable when the client redeems its code. Its random key travels in
+// the encrypted props of the library's tokens, so D1 stays the only place that
+// decides what a grant may do and whether it still exists.
+const oauthPendingHash = (grantKey: string) => `oauth-pending:${grantKey}`;
+const oauthActiveHash = (grantKey: string) => `oauth:${grantKey}`;
+
+export async function createPendingOAuthGrant(
+  db: D1Database,
+  input: CreateAgentTokenInput,
+  clientId: string,
+): Promise<string> {
+  const grantKey = crypto.randomUUID();
+  const now = new Date();
+  await db.batch([
+    // Codes live 10 minutes, so an older pending row can never be redeemed.
+    db.prepare("DELETE FROM agent_tokens WHERE token_hash GLOB 'oauth-pending:*' AND created_at < ?")
+      .bind(new Date(now.getTime() - 60 * 60 * 1000).toISOString()),
+    insertStatement(db, input, {
+      kind: 'oauth', hash: oauthPendingHash(grantKey), hint: 'OAuth', oauthClientId: clientId,
+    }, now).statement,
+  ]);
+  return grantKey;
+}
+
+// The strict single-use check that KV, being eventually consistent, cannot
+// give: only one redemption finds the pending row. The first statement ends
+// the client's earlier grant, and on a replay it ends the grant that the first
+// redemption activated (RFC 6749 §4.1.2).
+export async function activateOAuthGrant(db: D1Database, grantKey: string, clientId: string): Promise<boolean> {
   const nowIso = new Date().toISOString();
-  // An OAuth grant whose refresh tokens are all used up, revoked or expired
-  // can no longer mint access tokens: the client has to reconnect even though
-  // the grant itself is still active.
+  const [, activated] = await db.batch([
+    db.prepare(`
+      UPDATE agent_tokens SET revoked_at = ?, updated_at = ?
+      WHERE oauth_client_id = ? AND token_hash GLOB 'oauth:*' AND revoked_at IS NULL
+    `).bind(nowIso, nowIso, clientId),
+    db.prepare(`
+      UPDATE agent_tokens SET token_hash = ?, updated_at = ?
+      WHERE token_hash = ? AND oauth_client_id = ? AND revoked_at IS NULL
+    `).bind(oauthActiveHash(grantKey), nowIso, oauthPendingHash(grantKey), clientId),
+  ]);
+  return Number(activated.meta.changes ?? 0) > 0;
+}
+
+export function findOAuthPrincipal(db: D1Database, grantKey: string): Promise<AgentPrincipal | null> {
+  return findActivePrincipal(db, oauthActiveHash(grantKey));
+}
+
+export async function listAgentTokens(
+  db: D1Database,
+  vault: TokenVault | null = null,
+): Promise<AgentTokenSummary[]> {
   const rows = await db.prepare(`
-    SELECT ${TOKEN_COLUMNS},
-           CASE WHEN kind = 'oauth' THEN EXISTS (
-             SELECT 1 FROM oauth_tokens t
-             WHERE t.grant_id = agent_tokens.id AND t.kind = 'refresh'
-               AND t.revoked_at IS NULL AND t.rotated_at IS NULL AND t.expires_at > ?
-           ) ELSE 0 END AS oauth_live
+    SELECT
+      id, name, kind, token_hash, token_hint, scopes, prefixes, allow_plus_tags,
+      recipient_policy, recipient_allowlist, send_limit_hour, send_limit_day,
+      expires_at, revoked_at, last_used_at, last_used_ip, created_at, updated_at,
+      token_ciphertext
     FROM agent_tokens
+    WHERE token_hash NOT GLOB 'oauth-pending:*'
     ORDER BY
       CASE WHEN revoked_at IS NULL THEN 0 ELSE 1 END ASC,
       created_at DESC,
       id DESC
-  `).bind(nowIso).all<AgentTokenRow>();
+  `).all<AgentTokenRow>();
 
-  return (rows.results ?? []).map((row) => toAgentTokenSummary(row, nowIso, vaultKeyId));
-}
-
-export async function getAgentTokenRow(db: D1Database, id: number): Promise<AgentTokenRow | null> {
-  return db.prepare(`
-    SELECT ${TOKEN_COLUMNS}
-    FROM agent_tokens
-    WHERE id = ?
-  `).bind(id).first<AgentTokenRow>();
+  const nowIso = new Date().toISOString();
+  return (rows.results ?? []).map((row) => toAgentTokenSummary(row, nowIso, vault));
 }
 
 export async function getAgentTokenById(
   db: D1Database,
   id: number,
-  vaultKeyId: string | null = null,
 ): Promise<AgentTokenSummary | null> {
-  const row = await getAgentTokenRow(db, id);
-  return row ? toAgentTokenSummary(row, new Date().toISOString(), vaultKeyId) : null;
+  const row = await db.prepare(`
+    SELECT
+      id, name, kind, token_hash, token_hint, scopes, prefixes, allow_plus_tags,
+      recipient_policy, recipient_allowlist, send_limit_hour, send_limit_day,
+      expires_at, revoked_at, last_used_at, last_used_ip, created_at, updated_at
+    FROM agent_tokens
+    WHERE id = ?
+  `).bind(id).first<AgentTokenRow>();
+  return row ? toAgentTokenSummary(row) : null;
 }
 
-export type RevealResult =
-  | { ok: true; token: string; item: AgentTokenSummary }
-  | { ok: false; status: 404 | 409; error: string };
-
 // Decrypts a static token for the console's copy button. Callers must audit
-// the reveal and must never log the returned value.
+// it and never log the value. Null when the token cannot be copied.
 export async function revealAgentToken(
   db: D1Database,
   id: number,
   vault: TokenVault | null,
-): Promise<RevealResult> {
-  const row = await getAgentTokenRow(db, id);
-  if (!row) return { ok: false, status: 404, error: 'Agent Token 不存在' };
-  const item = toAgentTokenSummary(row, new Date().toISOString(), vault?.keyId ?? null);
-  if (item.status !== 'active') {
-    return { ok: false, status: 409, error: 'Token 已吊销或过期，无法复制' };
-  }
-  if (item.copy_state !== 'available' || !vault) {
-    return { ok: false, status: 409, error: copyUnavailableMessage(item.copy_state) };
-  }
-  const token = await vault.open(row.token_ciphertext, row.token_hash);
-  // Re-hash as an integrity check: never hand out a value that would not authenticate.
-  if (!token || await hashAgentToken(token) !== row.token_hash) {
-    return { ok: false, status: 409, error: copyUnavailableMessage('key_changed') };
-  }
-  return { ok: true, token, item };
-}
-
-export function copyUnavailableMessage(state: AgentTokenSummary['copy_state']): string {
-  if (state === 'legacy') return '此 Token 只保存了哈希（创建于旧版本，或创建时未配置 TOKEN_VAULT_KEY），无法再次显示。可以用相同权限生成一个可复制的新 Token，原 Token 不受影响。';
-  if (state === 'key_changed') return 'TOKEN_VAULT_KEY 已更换，无法解密此 Token（Token 本身仍然有效）。可以用相同权限生成一个可复制的新 Token。';
-  if (state === 'vault_disabled') return '未配置有效的 TOKEN_VAULT_KEY，复制功能已停用（Token 本身仍然有效）。在 Cloudflare 中配置该 Secret 后，之前加密保存的 Token 可以再次复制；未配置期间新建的 Token 只保存了哈希，仍无法复制。';
-  if (state === 'oauth') return 'OAuth 授权的凭据由客户端保管，无法复制。';
-  return 'Token 无法复制';
-}
-
-// Issues a new copyable static token with the same policy and expiry as an
-// existing one. The original stays valid: the administrator revokes it
-// separately once the new token is in place.
-export async function reissueAgentToken(
-  db: D1Database,
-  id: number,
-  vault: TokenVault | null,
-): Promise<{ ok: true; created: CreatedAgentToken; source: AgentTokenSummary } | { ok: false; status: 404 | 409; error: string }> {
-  // Reissuing without a vault would only produce another uncopyable token.
-  if (!vault) return { ok: false, status: 409, error: copyUnavailableMessage('vault_disabled') };
-  const row = await getAgentTokenRow(db, id);
-  if (!row) return { ok: false, status: 404, error: 'Agent Token 不存在' };
-  const source = toAgentTokenSummary(row, new Date().toISOString(), vault.keyId);
-  if (source.kind !== 'static') return { ok: false, status: 409, error: 'OAuth 授权无法重新生成 Token' };
-  if (source.status !== 'active') return { ok: false, status: 409, error: 'Token 已吊销或过期' };
-
-  const created = await createAgentToken(db, {
-    name: source.name,
-    scopes: source.scopes,
-    prefixes: source.prefixes,
-    allowPlusTags: source.allow_plus_tags,
-    recipientPolicy: source.recipient_policy,
-    recipientAllowlist: source.recipient_allowlist,
-    sendLimitHour: source.send_limit_hour,
-    sendLimitDay: source.send_limit_day,
-    expiresInDays: null,
-  }, vault, { expiresAt: source.expires_at });
-  return { ok: true, created, source };
-}
-
-export interface OAuthGrantClient {
-  clientId: string;
-  clientName: string;
-  redirectUri: string;
-}
-
-// An approved OAuth consent becomes an agent_tokens row so it shares the
-// static tokens' policy enforcement, quotas, audit trail and revoke buttons.
-// Its token_hash is a random `oauth:` placeholder so no presented bearer can
-// match it; the caller picks it, so later statements in the same batch can
-// find the new row without knowing its id.
-//
-// Returns a statement rather than running it: the code exchange inserts the
-// grant in one batch with the code claim and the tokens, and `guardSql` makes
-// the insert a no-op unless that batch's claim succeeded.
-export function oauthGrantInsertStatement(
-  db: D1Database,
-  input: CreateAgentTokenInput,
-  client: OAuthGrantClient,
-  options: { placeholderHash: string; now: Date; guardSql: string; guardBinds: unknown[] },
-): D1PreparedStatement {
-  const nowIso = options.now.toISOString();
-  return db.prepare(`
-    INSERT INTO agent_tokens
-      (name, kind, token_hash, token_hint, scopes, prefixes, allow_plus_tags,
-       recipient_policy, recipient_allowlist, send_limit_hour, send_limit_day,
-       expires_at, revoked_at, last_used_at, last_used_ip, created_at, updated_at,
-       token_ciphertext, oauth_client_id, oauth_client_name, oauth_redirect_uri)
-    SELECT ?, 'oauth', ?, 'OAuth', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?, ?, '', ?, ?, ?
-    WHERE ${options.guardSql}
-  `).bind(
-    input.name,
-    options.placeholderHash,
-    JSON.stringify(input.scopes),
-    JSON.stringify(input.prefixes),
-    input.allowPlusTags ? 1 : 0,
-    input.recipientPolicy,
-    JSON.stringify(input.recipientAllowlist),
-    input.sendLimitHour,
-    input.sendLimitDay,
-    expiresAtFor(input, options.now),
-    nowIso,
-    nowIso,
-    client.clientId.slice(0, 512),
-    client.clientName.slice(0, 120),
-    client.redirectUri.slice(0, 512),
-    ...options.guardBinds,
-  );
-}
-
-export function oauthGrantPlaceholderHash(): string {
-  return `oauth:${encodeBase64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
-}
-
-export function principalFromRow(row: AgentTokenRow, scopeLimit?: AgentScope[]): AgentPrincipal {
-  const summary = toAgentTokenSummary(row);
-  return {
-    kind: 'agent',
-    tokenId: summary.id,
-    name: summary.name,
-    // An OAuth access token may carry fewer scopes than its grant.
-    scopes: scopeLimit ? summary.scopes.filter((scope) => scopeLimit.includes(scope)) : summary.scopes,
-    prefixes: summary.prefixes,
-    allowPlusTags: summary.allow_plus_tags,
-    recipientPolicy: summary.recipient_policy,
-    recipientAllowlist: summary.recipient_allowlist,
-    sendLimitHour: summary.send_limit_hour,
-    sendLimitDay: summary.send_limit_day,
-  };
+): Promise<CreatedAgentToken | null> {
+  const row = await db.prepare('SELECT * FROM agent_tokens WHERE id = ?').bind(id).first<AgentTokenRow>();
+  if (!row || !vault) return null;
+  const item = toAgentTokenSummary(row, undefined, vault);
+  const token = item.copyable ? await vault.open(row.token_ciphertext, row.token_hash) : null;
+  return token ? { token, item } : null;
 }
 
 export async function verifyAgentToken(
@@ -519,11 +428,18 @@ export async function verifyAgentToken(
   rawToken: string,
 ): Promise<AgentPrincipal | null> {
   if (!isAgentTokenFormat(rawToken)) return null;
-  const tokenHash = await hashAgentToken(rawToken);
+  return findActivePrincipal(db, await hashAgentToken(rawToken));
+}
+
+// Looked up on every request, so revoking a row takes effect immediately.
+async function findActivePrincipal(db: D1Database, tokenHash: string): Promise<AgentPrincipal | null> {
   const row = await db.prepare(`
-    SELECT ${TOKEN_COLUMNS}
+    SELECT
+      id, name, kind, token_hash, token_hint, scopes, prefixes, allow_plus_tags,
+      recipient_policy, recipient_allowlist, send_limit_hour, send_limit_day,
+      expires_at, revoked_at, last_used_at, last_used_ip, created_at, updated_at
     FROM agent_tokens
-    WHERE token_hash = ? AND kind = 'static'
+    WHERE token_hash = ?
   `).bind(tokenHash).first<AgentTokenRow>();
 
   if (!row) return null;
@@ -531,7 +447,19 @@ export async function verifyAgentToken(
   const nowIso = new Date().toISOString();
   if (row.expires_at && row.expires_at <= nowIso) return null;
 
-  return principalFromRow(row);
+  const summary = toAgentTokenSummary(row, nowIso);
+  return {
+    kind: 'agent',
+    tokenId: summary.id,
+    name: summary.name,
+    scopes: summary.scopes,
+    prefixes: summary.prefixes,
+    allowPlusTags: summary.allow_plus_tags,
+    recipientPolicy: summary.recipient_policy,
+    recipientAllowlist: summary.recipient_allowlist,
+    sendLimitHour: summary.send_limit_hour,
+    sendLimitDay: summary.send_limit_day,
+  };
 }
 
 export async function touchAgentTokenUsage(
@@ -552,57 +480,22 @@ export async function touchAgentTokenUsage(
 
 export async function revokeAgentToken(db: D1Database, id: number): Promise<boolean> {
   const nowIso = new Date().toISOString();
-  const [result] = await db.batch([
-    db.prepare(`
-      UPDATE agent_tokens
-      SET revoked_at = ?, updated_at = ?
-      WHERE id = ? AND revoked_at IS NULL
-    `).bind(nowIso, nowIso, id),
-    // Disconnecting an OAuth client also voids its approved but not yet
-    // exchanged codes; otherwise one could still mint a fresh grant for up
-    // to the code lifetime. Static tokens have no client, so this is a no-op.
-    db.prepare(`
-      DELETE FROM oauth_codes
-      WHERE used_at IS NULL AND client_id IN (
-        SELECT oauth_client_id FROM agent_tokens
-        WHERE id = ? AND kind = 'oauth' AND revoked_at = ?
-      )
-    `).bind(id, nowIso),
-  ]);
+  const result = await db.prepare(`
+    UPDATE agent_tokens
+    SET revoked_at = ?, updated_at = ?
+    WHERE id = ? AND revoked_at IS NULL
+  `).bind(nowIso, nowIso, id).run();
   return Number(result.meta.changes ?? 0) > 0;
 }
 
 export async function revokeAllAgentTokens(db: D1Database): Promise<number> {
   const nowIso = new Date().toISOString();
-  const [result] = await db.batch([
-    db.prepare(`
-      UPDATE agent_tokens
-      SET revoked_at = ?, updated_at = ?
-      WHERE revoked_at IS NULL
-    `).bind(nowIso, nowIso),
-    db.prepare('UPDATE oauth_tokens SET revoked_at = ? WHERE revoked_at IS NULL').bind(nowIso),
-    // An approved but not yet exchanged code would otherwise create a fresh
-    // grant right after the administrator revoked everything.
-    db.prepare('DELETE FROM oauth_codes WHERE used_at IS NULL'),
-  ]);
+  const result = await db.prepare(`
+    UPDATE agent_tokens
+    SET revoked_at = ?, updated_at = ?
+    WHERE revoked_at IS NULL
+  `).bind(nowIso, nowIso).run();
   return Number(result.meta.changes ?? 0);
-}
-
-function copyState(row: AgentTokenRow, vaultKeyId: string | null): AgentTokenSummary['copy_state'] {
-  if (row.kind === 'oauth') return 'oauth';
-  if (vaultKeyId === null) return 'vault_disabled';
-  const state = sealedState(row.token_ciphertext ?? '', vaultKeyId);
-  if (state === 'missing') return 'legacy';
-  return state;
-}
-
-function redirectHost(uri: string): string {
-  if (!uri) return '';
-  try {
-    return new URL(uri).host;
-  } catch {
-    return '';
-  }
 }
 
 function parsePositiveInt(
@@ -631,3 +524,8 @@ function parseStringArray<T extends string>(raw: string): T[] {
   }
 }
 
+function encodeBase64Url(value: Uint8Array): string {
+  let binary = '';
+  for (const byte of value) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}

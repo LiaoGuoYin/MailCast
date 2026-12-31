@@ -17,32 +17,19 @@ interface Snippet {
 // the variable is set.
 const TOKEN_PLACEHOLDER = '${MAILCAST_MCP_TOKEN}';
 
-// Copying needs the plaintext, so it is fetched per click from an audited
-// endpoint and kept only in the open modal; nothing is cached or stored.
-function maskToken(token: string): string {
-  return `${token.slice(0, 3)}${'•'.repeat(16)}${token.slice(-4)}`;
-}
-
-// Safari only lets a page write the clipboard inside the click handler.
-// ClipboardItem accepts a promise, so the reveal request can resolve after
-// the handler returns; other browsers fall back to writeText once it does.
-// Resolves to whether the clipboard actually took the text, so the caller
-// never reports a copy that did not happen (copyText toasts the failure).
-async function copyLater(getText: () => Promise<string>, label: string): Promise<boolean> {
-  const textPromise = getText();
+// Safari only allows clipboard writes during the click itself, so the write
+// starts at once with a promise that the reveal request resolves later.
+async function copyLater(text: Promise<string>, label: string): Promise<void> {
   if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
     try {
-      await navigator.clipboard.write([
-        new ClipboardItem({ 'text/plain': textPromise.then((text) => new Blob([text], { type: 'text/plain' })) }),
-      ]);
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text })]);
       toast(`${label}已复制`, 'success');
-      return true;
+      return;
     } catch {
-      // Rethrows here if the reveal itself failed; otherwise retry below.
-      await textPromise;
+      // Fall through: this rethrows a failed reveal, or retries a refused write.
     }
   }
-  return copyText(await textPromise, label);
+  await copyText(await text, label);
 }
 
 const agentsView = (() => {
@@ -81,11 +68,8 @@ const agentsView = (() => {
   // One code block with client tabs and a copy button in its header bar,
   // shared by the page (placeholder token) and the created-token modal (real
   // token) so both show the same thing in the same place.
-  // `display` is what the block shows; the copy button always copies the
-  // real value, so a masked token never ends up in a client config.
-  function mountSnippet(host: HTMLElement, token: string, display = token) {
+  function mountSnippet(host: HTMLElement, token: string) {
     const snippets = buildSnippets(token);
-    let shown = buildSnippets(display);
     let current: ClientKey = 'json';
     host.innerHTML = `
       <div class="mcp-snippet">
@@ -96,7 +80,7 @@ const agentsView = (() => {
           </div>
           <button type="button" class="mcp-snippet-copy" data-snippet-copy>${ICONS.copy}<span>复制</span></button>
         </div>
-        <pre class="mcp-snippet-code"><code>${escapeHtml(shown[current].code)}</code></pre>
+        <pre class="mcp-snippet-code"><code>${escapeHtml(snippets[current].code)}</code></pre>
       </div>`;
 
     const code = $('.mcp-snippet-code code', host);
@@ -106,49 +90,12 @@ const agentsView = (() => {
         host.querySelectorAll<HTMLButtonElement>('[data-client]').forEach((other) => {
           other.setAttribute('aria-selected', String(other === tab));
         });
-        code.textContent = shown[current].code;
+        code.textContent = snippets[current].code;
       });
     });
     $('[data-snippet-copy]', host).addEventListener('click', () => {
       void copyText(snippets[current].code, `${snippets[current].label} 配置`);
     });
-    return {
-      setRevealed(revealed: boolean) {
-        shown = buildSnippets(revealed ? token : display);
-        code.textContent = shown[current].code;
-      },
-    };
-  }
-
-  // A masked secret with show/hide and copy. Revealing it also unmasks the
-  // snippet below so the two never disagree.
-  function secretFieldHtml(token: string): string {
-    return `
-      <div class="mcp-copy-field mcp-secret-field">
-        <code data-secret-value>${escapeHtml(maskToken(token))}</code>
-        <button type="button" class="icon-btn" data-secret-toggle aria-pressed="false" title="显示 Token" aria-label="显示 Token">${ICONS.eye}</button>
-        <button type="button" class="icon-btn" data-secret-copy title="复制 Token" aria-label="复制 Token">${ICONS.copy}</button>
-      </div>`;
-  }
-
-  function bindSecretField(overlay: HTMLElement, token: string, onReveal: (revealed: boolean) => void) {
-    const value = $('[data-secret-value]', overlay);
-    const toggle = $<HTMLButtonElement>('[data-secret-toggle]', overlay);
-    toggle.addEventListener('click', () => {
-      const revealed = toggle.getAttribute('aria-pressed') !== 'true';
-      toggle.setAttribute('aria-pressed', String(revealed));
-      const label = revealed ? '隐藏 Token' : '显示 Token';
-      toggle.title = label;
-      toggle.setAttribute('aria-label', label);
-      toggle.innerHTML = revealed ? ICONS.eyeOff : ICONS.eye;
-      value.textContent = revealed ? token : maskToken(token);
-      onReveal(revealed);
-    });
-    $('[data-secret-copy]', overlay).addEventListener('click', () => void copyText(token, 'Token'));
-  }
-
-  async function revealToken(id: number): Promise<CreatedAgentTokenResponse> {
-    return api<CreatedAgentTokenResponse>(`/settings/mcp/tokens/${id}/reveal`, { method: 'POST' });
   }
 
   function tokenRow(token: AgentTokenSummary): string {
@@ -168,9 +115,7 @@ const agentsView = (() => {
     ].join('');
     const isOAuth = token.kind === 'oauth';
     const meta = [
-      isOAuth
-        ? `回调 ${escapeHtml(token.oauth_redirect_host || '未知')}`
-        : `<code>${escapeHtml(token.token_hint)}</code>`,
+      `<code>${escapeHtml(token.token_hint)}</code>`,
       token.last_used_at
         ? `${escapeHtml(relTime(token.last_used_at))}使用${token.last_used_ip ? ` · ${escapeHtml(token.last_used_ip)}` : ''}`
         : '尚未使用',
@@ -183,52 +128,21 @@ const agentsView = (() => {
         <div class="mcp-token-main">
           <div class="mcp-token-title">
             <strong>${escapeHtml(token.name)}</strong>
-            ${isOAuth ? '<span class="mcp-tag is-oauth">OAuth</span>' : ''}
-            ${isOAuth && token.status === 'active' && !token.oauth_connected ? '<span class="mcp-tag is-warn">需重新连接</span>' : ''}
             <span class="mcp-state is-${escapeHtml(token.status)}">${statusLabel}</span>
           </div>
           <div class="mcp-token-tags">${prefixTags}${token.allow_plus_tags && !allPrefixes ? '<span class="mcp-tag mono">+tag</span>' : ''}${scopeTags}</div>
           <div class="mcp-token-meta">${meta}</div>
-          ${token.status === 'active' ? copyNote(token) : ''}
+          ${token.status === 'active' && !isOAuth && !token.copyable
+            ? '<p class="mcp-token-note">无法再次复制。需要时请新建一个 Token，这个 Token 继续有效。</p>'
+            : ''}
         </div>
-        ${token.status === 'active' ? tokenActions(token) : ''}
+        ${token.status === 'active'
+          ? `<div class="mcp-token-actions">
+              ${token.copyable ? `<button type="button" class="btn btn-sm" data-copy-token="${token.id}">${ICONS.copy}<span>复制</span></button>` : ''}
+              <button type="button" class="btn btn-sm btn-ghost mcp-danger-link" data-revoke-token="${token.id}">${isOAuth ? '断开' : '吊销'}</button>
+            </div>`
+          : ''}
       </article>`;
-  }
-
-  function copyNote(token: AgentTokenSummary): string {
-    if (token.copy_state === 'legacy') {
-      return '<p class="mcp-token-note">只保存了哈希（创建于旧版本，或创建时未配置 TOKEN_VAULT_KEY），无法再次复制。可以按相同权限生成一个可复制的新 Token，原 Token 继续有效。</p>';
-    }
-    if (token.copy_state === 'key_changed') {
-      return '<p class="mcp-token-note">TOKEN_VAULT_KEY 更换后无法解密，Token 本身仍然有效。可以按相同权限生成一个可复制的新 Token。</p>';
-    }
-    if (token.copy_state === 'vault_disabled') {
-      return '<p class="mcp-token-note">未配置有效的 TOKEN_VAULT_KEY，复制功能已停用，Token 本身仍然有效。</p>';
-    }
-    if (token.kind === 'oauth' && !token.oauth_connected) {
-      return '<p class="mcp-token-note">刷新凭据已失效或过期，需要在客户端里重新连接。</p>';
-    }
-    return '';
-  }
-
-  function tokenActions(token: AgentTokenSummary): string {
-    const revoke = `<button type="button" class="btn btn-sm btn-ghost mcp-danger-link" data-revoke-token="${token.id}">${token.kind === 'oauth' ? '断开' : '吊销'}</button>`;
-    if (token.copy_state === 'available') {
-      return `
-        <div class="mcp-token-actions">
-          <button type="button" class="btn btn-sm" data-copy-token="${token.id}">${ICONS.copy}<span>复制</span></button>
-          <button type="button" class="btn btn-sm btn-ghost" data-config-token="${token.id}">配置</button>
-          ${revoke}
-        </div>`;
-    }
-    if (token.copy_state === 'legacy' || token.copy_state === 'key_changed') {
-      return `
-        <div class="mcp-token-actions">
-          <button type="button" class="btn btn-sm btn-ghost" data-reissue-token="${token.id}">生成可复制的新 Token</button>
-          ${revoke}
-        </div>`;
-    }
-    return `<div class="mcp-token-actions">${revoke}</div>`;
   }
 
   function render() {
@@ -250,11 +164,10 @@ const agentsView = (() => {
     bar.style.width = `${limit > 0 ? Math.min(100, (used / limit) * 100) : 0}%`;
     bar.classList.toggle('is-full', limit > 0 && used >= limit);
 
-    const vaultBanner = $('#mcp-vault-banner');
-    vaultBanner.hidden = mcpData.token_vault === 'ready';
-    $('[data-vault-message]', vaultBanner).textContent = mcpData.token_vault === 'invalid'
-      ? 'TOKEN_VAULT_KEY 格式无效（需要 32 字节以上的随机值，base64 或 hex 编码，且不能与管理密码相同），复制功能已停用。'
-      : '未配置 TOKEN_VAULT_KEY：新建的 Token 只显示一次，复制功能已停用。现有 Token 不受影响。';
+    $('#mcp-vault-banner').hidden = mcpData.token_vault === 'ready';
+    $('#mcp-vault-message').textContent = mcpData.token_vault === 'invalid'
+      ? 'TOKEN_VAULT_KEY 无效，Token 暂时无法复制。请用 openssl rand -base64 32 重新生成；现有 Token 不受影响。'
+      : '未配置 TOKEN_VAULT_KEY，新建的 Token 只显示一次。现有 Token 不受影响。';
 
     $('#mcp-token-count').textContent = tokens.length ? `${activeCount} 个有效` : '';
     $('#mcp-tokens-footer').hidden = activeCount < 2;
@@ -264,7 +177,7 @@ const agentsView = (() => {
         <div class="mcp-empty">
           <span class="mcp-empty-icon">${ICONS.key}</span>
           <strong>还没有 Token</strong>
-          <small>新建一个 Token，再把配置粘贴进 Claude Code 或 Codex；ChatGPT 通过 OAuth 连接，不需要 Token。</small>
+          <small>新建一个 Token，再把配置粘贴进 Claude Code 或 Codex；ChatGPT 使用 OAuth，不需要 Token。</small>
         </div>`;
   }
 
@@ -289,28 +202,25 @@ const agentsView = (() => {
     await refresh();
   }
 
-  // Shows a token with its client configs. Used right after creating one and
-  // from the list's 配置 button; the token stays masked until asked for.
-  function openTokenModal(created: CreatedAgentTokenResponse, { justCreated = false } = {}) {
-    const copyable = created.item.copy_state === 'available';
-    const notice = !justCreated
-      ? '已从加密存储取出。默认隐藏显示，复制按钮始终复制完整值。'
-      : copyable
-        ? 'Token 默认隐藏显示。以后也可以在列表里点「复制」或「配置」再次取用。'
-        : '完整 Token 只显示这一次。关闭前请复制，或直接把下方配置粘贴进客户端。';
+  function openCreatedModal(created: CreatedAgentTokenResponse) {
     const overlay = openModal(`
       <div class="modal-header">
         <div class="modal-heading">
-          <h3 class="modal-title">${justCreated ? 'Token 已创建' : '客户端配置'}</h3>
+          <h3 class="modal-title">Token 已创建</h3>
           <p class="modal-subtitle">${escapeHtml(created.item.name)}</p>
         </div>
         <button type="button" class="icon-btn" data-act="close" title="关闭" aria-label="关闭">${ICONS.close}</button>
       </div>
       <div class="modal-body mcp-modal-body">
-        <p class="mcp-notice">${ICONS.alert}<span>${notice}</span></p>
+        <p class="mcp-notice">${ICONS.alert}<span>${created.item.copyable
+          ? '以后也可以在 Token 列表里再次复制。'
+          : '完整 Token 只显示这一次。关闭前请复制，或直接把下方配置粘贴进客户端。'}</span></p>
         <div class="field">
           <span class="field-label">Token</span>
-          ${secretFieldHtml(created.token)}
+          <div class="mcp-copy-field">
+            <code>${escapeHtml(created.token)}</code>
+            <button type="button" class="icon-btn" data-copy-token title="复制 Token" aria-label="复制 Token">${ICONS.copy}</button>
+          </div>
         </div>
         <div class="field">
           <span class="field-label">客户端配置</span>
@@ -322,8 +232,8 @@ const agentsView = (() => {
       </div>
     `);
     overlay.querySelectorAll('[data-act="close"]').forEach((btn) => btn.addEventListener('click', closeModal));
-    const snippet = mountSnippet($('[data-snippet-host]', overlay), created.token, maskToken(created.token));
-    bindSecretField(overlay, created.token, (revealed) => snippet.setRevealed(revealed));
+    $('[data-copy-token]', overlay).addEventListener('click', () => void copyText(created.token, 'Token'));
+    mountSnippet($('[data-snippet-host]', overlay), created.token);
   }
 
   function openCreateModal() {
@@ -360,7 +270,7 @@ const agentsView = (() => {
         });
         closeModal();
         await refresh();
-        openTokenModal(created, { justCreated: true });
+        openCreatedModal(created);
       } catch (error) {
         if (!isUnauthorized(error)) toast(`创建失败：${errorMessage(error)}`, 'error');
       } finally {
@@ -369,45 +279,6 @@ const agentsView = (() => {
     });
 
     $('#mcp-token-name', overlay).focus();
-  }
-
-  async function reissue(token: AgentTokenSummary, button: HTMLButtonElement) {
-    const confirmed = await confirmDialog({
-      title: '生成可复制的新 Token',
-      message: `会按「${token.name}」的前缀、权限和到期时间生成一个新 Token，以后可以随时复制。原 Token（${token.token_hint}）不会被吊销，换好客户端配置后可以再手动吊销它。`,
-      confirmText: '生成',
-    });
-    if (!confirmed) return;
-    button.disabled = true;
-    try {
-      const created = await api<CreatedAgentTokenResponse>(`/settings/mcp/tokens/${token.id}/reissue`, { method: 'POST' });
-      await refresh();
-      openTokenModal(created, { justCreated: true });
-    } catch (error) {
-      if (!isUnauthorized(error)) toast(`生成失败：${errorMessage(error)}`, 'error');
-      button.disabled = false;
-    }
-  }
-
-  async function revoke(token: AgentTokenSummary, button: HTMLButtonElement) {
-    const isOAuth = token.kind === 'oauth';
-    const confirmed = await confirmDialog({
-      title: isOAuth ? '断开 OAuth 连接' : '吊销 Token',
-      message: isOAuth
-        ? `确定断开「${token.name}」吗？该客户端的访问凭据会立即失效，需要重新授权才能再连接。`
-        : `确定吊销「${token.name}」（${token.token_hint}）吗？吊销后无法恢复，审计记录会保留。`,
-      confirmText: isOAuth ? '断开' : '吊销',
-    });
-    if (!confirmed) return;
-    button.disabled = true;
-    try {
-      await api(`/settings/mcp/tokens/${token.id}/revoke`, { method: 'POST' });
-      await refresh();
-      toast(isOAuth ? '已断开连接' : 'Token 已吊销', 'success');
-    } catch (error) {
-      if (!isUnauthorized(error)) toast(`吊销失败：${errorMessage(error)}`, 'error');
-      button.disabled = false;
-    }
   }
 
   function init() {
@@ -481,32 +352,38 @@ const agentsView = (() => {
       }
     });
 
-    $('#mcp-tokens-list').addEventListener('click', (event) => {
-      const button = (event.target as Element).closest<HTMLButtonElement>(
-        '[data-copy-token], [data-config-token], [data-reissue-token], [data-revoke-token]',
-      );
-      if (!button || button.disabled) return;
-      const id = button.dataset.copyToken ?? button.dataset.configToken ?? button.dataset.reissueToken ?? button.dataset.revokeToken;
-      const token = mcpData?.tokens.find((item) => String(item.id) === id);
-      if (!token) return;
-
-      if (button.dataset.copyToken) {
-        // Called synchronously inside the click so Safari keeps the gesture.
-        void copyLater(async () => (await revealToken(token.id)).token, 'Token').catch((error) => {
+    $('#mcp-tokens-list').addEventListener('click', async (event) => {
+      const copyButton = (event.target as Element).closest<HTMLButtonElement>('[data-copy-token]');
+      if (copyButton) {
+        const revealed = api<CreatedAgentTokenResponse>(
+          `/settings/mcp/tokens/${copyButton.dataset.copyToken}/reveal`, { method: 'POST' },
+        );
+        copyLater(revealed.then(({ token }) => token), 'Token').catch((error) => {
           if (!isUnauthorized(error)) toast(`复制失败：${errorMessage(error)}`, 'error');
         });
-      } else if (button.dataset.configToken) {
-        button.disabled = true;
-        revealToken(token.id)
-          .then((revealed) => openTokenModal(revealed))
-          .catch((error) => {
-            if (!isUnauthorized(error)) toast(`读取失败：${errorMessage(error)}`, 'error');
-          })
-          .finally(() => { button.disabled = false; });
-      } else if (button.dataset.reissueToken) {
-        void reissue(token, button);
-      } else {
-        void revoke(token, button);
+        return;
+      }
+      const button = (event.target as Element).closest<HTMLButtonElement>('[data-revoke-token]');
+      if (!button || button.disabled) return;
+      const token = mcpData?.tokens.find((item) => String(item.id) === button.dataset.revokeToken);
+      if (!token) return;
+      const action = token.kind === 'oauth' ? '断开' : '吊销';
+      const confirmed = await confirmDialog({
+        title: token.kind === 'oauth' ? '断开 OAuth 连接' : '吊销 Token',
+        message: token.kind === 'oauth'
+          ? `确定断开「${token.name}」吗？该应用会立即失去访问权限，重新授权后才能再次连接。`
+          : `确定吊销「${token.name}」（${token.token_hint}）吗？吊销后无法恢复，审计记录会保留。`,
+        confirmText: action,
+      });
+      if (!confirmed) return;
+      button.disabled = true;
+      try {
+        await api(`/settings/mcp/tokens/${token.id}/revoke`, { method: 'POST' });
+        await refresh();
+        toast(`已${action}「${token.name}」`, 'success');
+      } catch (error) {
+        if (!isUnauthorized(error)) toast(`${action}失败：${errorMessage(error)}`, 'error');
+        button.disabled = false;
       }
     });
   }

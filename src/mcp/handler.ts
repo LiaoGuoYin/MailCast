@@ -1,8 +1,7 @@
 import { Hono } from 'hono';
 import { requestIp } from '../audit';
-import { touchAgentTokenUsage, verifyAgentToken } from '../auth/agent-token';
-import { bearerChallenge, resourceFor } from '../oauth/config';
-import { isAccessTokenFormat, verifyAccessToken } from '../oauth/tokens';
+import { touchAgentTokenUsage } from '../auth/agent-token';
+import { authenticateMcpRequest, mcpAuthChallenge } from '../oauth';
 import { getMcpSettings } from '../settings';
 import type { Env } from '../types';
 import { APP_VERSION } from '../version';
@@ -45,12 +44,6 @@ function jsonRpcError(
     id,
     error: { code, message, ...(data !== undefined ? { data } : {}) },
   };
-}
-
-function extractBearerToken(header: string | undefined): string {
-  if (!header) return '';
-  const match = header.match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : '';
 }
 
 function isOriginAllowed(request: Request): boolean {
@@ -102,27 +95,12 @@ export function createMcpRoutes(options: CreateMcpRoutesOptions = {}) {
       return c.json({ error: 'Method Not Allowed' }, 405, { Allow: 'POST' });
     }
 
-    // Two credential kinds share this endpoint: OAuth access tokens (mca_…)
-    // bound to this origin's /mcp audience, and the long-lived static Agent
-    // Tokens (mc_…) that existing clients keep using unchanged.
-    const rawToken = extractBearerToken(c.req.header('Authorization'));
-    const principal = !rawToken
-      ? null
-      : isAccessTokenFormat(rawToken)
-        ? await verifyAccessToken(c.env.DB, rawToken, resourceFor(c.req.url))
-        : await verifyAgentToken(c.env.DB, rawToken);
+    const principal = await authenticateMcpRequest(c.req.raw, c.env);
     if (!principal) {
-      // RFC 9728 §5.1: point the client at the resource metadata so it can
-      // discover the authorization server and start OAuth.
       return c.json(
         { error: 'Unauthorized' },
         401,
-        {
-          'WWW-Authenticate': bearerChallenge(
-            c.req.url,
-            rawToken ? { code: 'invalid_token', description: 'The access token is invalid, expired or revoked' } : undefined,
-          ),
-        },
+        { 'WWW-Authenticate': mcpAuthChallenge(c.req.raw) },
       );
     }
 

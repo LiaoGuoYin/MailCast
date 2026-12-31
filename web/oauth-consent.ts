@@ -2,12 +2,11 @@ import { bindPolicyFields, policyFieldsHtml } from './agent-policy-form.js';
 import type { McpAdminResponse, OAuthConsentPreview, OAuthDecisionResponse } from './api-types.js';
 import { $, ICONS, api, closeModal, errorMessage, escapeHtml, isUnauthorized, openModal, toast } from './app.js';
 
-// OAuth consent screen. The Worker's /api/oauth/authorize validates the
-// request and redirects here (/oauth/consent?<original query>), where the
-// signed-in administrator decides what the client may access. The query is
-// sent back verbatim and re-validated by the server on every call.
+// OAuth authorization endpoint: a client sends the browser to
+// /oauth/consent?<query>, where the signed-in administrator decides what it may
+// access. The server validates the query again on every call below.
 
-export const CONSENT_PATH = '/oauth/consent';
+const CONSENT_PATH = '/oauth/consent';
 
 const SCOPE_LABELS: Record<string, string> = {
   'mail:read': '读取邮件',
@@ -23,15 +22,12 @@ function leaveConsentPage() {
 function clientSummary(preview: OAuthConsentPreview): string {
   const { client } = preview;
   const name = client.client_name || '未命名客户端';
-  // Every client registers itself (DCR), so its name is a claim, not an
-  // identity; the redirect host below is the part the server enforces.
-  const identity = '<span class="mcp-tag is-warn">自行注册，名称未经验证</span>';
   return `
     <div class="mcp-consent-client">
       <span class="mcp-consent-icon">${ICONS.shield}</span>
       <div>
         <strong>${escapeHtml(name)}</strong>
-        <div class="mcp-token-tags">${identity}</div>
+        <div class="mcp-token-tags"><span class="mcp-tag is-warn">自行注册，名称未经验证</span></div>
       </div>
     </div>
     <dl class="mcp-consent-facts">
@@ -107,8 +103,6 @@ export async function openOAuthConsentIfRequested(): Promise<void> {
       </div>
       <div class="modal-body mcp-modal-body">
         ${clientSummary(preview)}
-        ${preview.existing_grants > 0 ? `<p class="mcp-notice is-risk">${ICONS.alert}<span>该客户端已有 ${preview.existing_grants} 个授权，确认后会被这次授权替换，旧的访问凭据立即失效。</span></p>` : ''}
-        ${preview.scopes_requested ? '' : `<p class="mcp-notice">${ICONS.alert}<span>客户端没有请求具体的 MailCast 权限，请自行确认要授予的范围。</span></p>`}
         ${preview.mcp_enabled ? '' : `<p class="mcp-notice is-risk">${ICONS.alert}<span>MCP 服务当前已停用。授权会保存，但在「Agent 接入」里重新启用前无法连接。</span></p>`}
         <p class="mcp-notice">${ICONS.alert}<span>只授权你主动发起的连接。如果你没有在这个应用里点过「连接」，请拒绝。</span></p>
         ${policyFieldsHtml({
@@ -122,22 +116,17 @@ export async function openOAuthConsentIfRequested(): Promise<void> {
         <button type="submit" class="btn btn-primary">授权</button>
       </div>
     </form>
-  `, { wide: true, dismissible: false });
-  // Esc or a stray backdrop click must not silently abandon the request:
-  // the only ways out are an explicit 拒绝 or 授权.
+  `, { wide: true });
 
   const policy = bindPolicyFields(overlay);
   const form = $<HTMLFormElement>('#mcp-oauth-consent-form', overlay);
   const buttons = () => overlay.querySelectorAll<HTMLButtonElement>('.modal-footer button');
-  let decided = false;
 
   const run = async (action: () => Promise<void>, failure: string) => {
     buttons().forEach((b) => { b.disabled = true; });
     try {
-      decided = true;
       await action();
     } catch (error) {
-      decided = false;
       if (!isUnauthorized(error)) toast(`${failure}：${errorMessage(error)}`, 'error');
       buttons().forEach((b) => { b.disabled = false; });
     }
@@ -150,10 +139,6 @@ export async function openOAuthConsentIfRequested(): Promise<void> {
   $('[data-act="deny"]', overlay).addEventListener('click', () => {
     void run(() => decide('deny', query), '操作失败');
   });
-  // Another view closing all modals still leaves the page; the client gets
-  // no callback and its pending request expires on its side.
-  overlay.addEventListener('modal-closed', () => {
-    if (!decided) leaveConsentPage();
-  });
+  overlay.addEventListener('modal-closed', leaveConsentPage);
   $<HTMLInputElement>('#mcp-token-name', overlay).focus();
 }

@@ -358,7 +358,7 @@
             <div class="field">
               <span class="field-label">客户端配置</span>
               <div id="mcp-config-snippet"></div>
-              <small class="field-help">把 <code>${MAILCAST_MCP_TOKEN}</code> 换成 Token 的值，或设为同名环境变量。在下方 Token 列表点「配置」可以得到填好的配置。</small>
+              <small class="field-help">把 <code>${MAILCAST_MCP_TOKEN}</code> 换成 Token 的值，或设为同名环境变量。新建 Token 后会直接给出填好的配置。</small>
             </div>
             <div class="field">
               <span class="field-label">ChatGPT 等云端连接器（OAuth）</span>
@@ -367,7 +367,7 @@
                 <li>身份验证选 <strong>OAuth</strong>，Client ID 和 Client Secret 留空。</li>
                 <li>ChatGPT 会跳转到本控制台，登录后确认授予的前缀和权限即可。</li>
               </ol>
-              <small class="field-help">云端连接器无法填写固定 Token，所以改用 OAuth 授权。授权会作为一条 OAuth 记录出现在下方列表，随时可以断开。</small>
+              <small class="field-help">授权会出现在下方列表，随时可以断开。</small>
             </div>
           </section>
 
@@ -375,11 +375,11 @@
             <div class="settings-card-heading">
               <div>
                 <h2 id="mcp-tokens-title" class="card-title">Token</h2>
-                <p class="card-desc">Token 默认隐藏，点「复制」或「配置」随时取用，不需要吊销重建。每次复制都会记入审计日志。</p>
+                <p class="card-desc">给 Claude Code、Codex 等客户端使用。每次复制都会记入审计日志。</p>
               </div>
               <span id="mcp-token-count" class="count-label"></span>
             </div>
-            <p id="mcp-vault-banner" class="mcp-notice is-risk" role="status" hidden><span data-vault-message></span></p>
+            <p id="mcp-vault-banner" class="mcp-notice is-risk" role="status" hidden><span id="mcp-vault-message"></span></p>
             <div id="mcp-tokens-list" class="mcp-token-list" aria-live="polite"></div>
             <div id="mcp-tokens-footer" class="card-actions mcp-tokens-footer" hidden>
               <button type="button" id="mcp-revoke-all" class="btn btn-sm btn-ghost mcp-danger-link">全部吊销</button>
