@@ -161,51 +161,58 @@ export async function registerClient(
   const clientName = typeof meta.client_name === 'string' ? meta.client_name.trim().slice(0, MAX_NAME_LENGTH) : '';
   const clientUri = typeof meta.client_uri === 'string' && validateRedirectUri(meta.client_uri) ? meta.client_uri : '';
 
-  // Counted in D1 rather than per isolate, so the limit holds however many
-  // Worker instances serve the requests.
   const bucket = networkBucket(ipAddress);
   const windowStart = new Date(now.getTime() - REGISTER_WINDOW_MS).toISOString();
-  const recent = await db.prepare(`
-    SELECT COUNT(*) AS count FROM oauth_clients WHERE created_ip_bucket = ? AND created_at > ?
-  `).bind(bucket, windowStart).first<{ count: number }>();
-  if ((recent?.count ?? 0) >= MAX_REGISTRATIONS_PER_NETWORK) {
-    return { ok: false, status: 429, error: { error: 'slow_down', description: 'Too many client registrations, try again later' } };
-  }
-  const total = await db.prepare('SELECT COUNT(*) AS count FROM oauth_clients').first<{ count: number }>();
-  if ((total?.count ?? 0) >= MAX_REGISTERED_CLIENTS) {
-    const evicted = await db.prepare(`
-      DELETE FROM oauth_clients WHERE client_id IN (
-        SELECT c.client_id FROM oauth_clients c
-        WHERE NOT EXISTS (${activeGrantForClientSql('c.client_id')})
-        ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
-        LIMIT ?
-      )
-    `).bind((total?.count ?? 0) - MAX_REGISTERED_CLIENTS + 1).run();
-    if (Number(evicted.meta.changes ?? 0) === 0) {
-      return { ok: false, status: 503, error: { error: 'temporarily_unavailable', description: 'Client registration limit reached' } };
-    }
-  }
-
   const clientId = randomCredential(CLIENT_ID_PREFIX);
   const clientSecret = authMethod === 'none' ? '' : randomCredential(CLIENT_SECRET_PREFIX);
   const secretHash = clientSecret ? await sha256Base64Url(clientSecret) : '';
   const issuedAt = Math.floor(now.getTime() / 1000);
 
-  await db.prepare(`
-    INSERT INTO oauth_clients
-      (client_id, client_secret_hash, client_name, client_uri, redirect_uris,
-       token_endpoint_auth_method, created_ip_bucket, created_at, last_used_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
-  `).bind(
-    clientId,
-    secretHash,
-    clientName,
-    clientUri,
-    JSON.stringify(redirectUris),
-    authMethod,
-    bucket,
-    now.toISOString(),
-  ).run();
+  // Both limits are evaluated inside one D1 transaction, in the statements
+  // that write, so concurrent registrations cannot all pass a check made
+  // before any of them inserted. Counted in D1 rather than per isolate, so
+  // the limit holds however many Worker instances serve the requests.
+  const underRateLimit = `(SELECT COUNT(*) FROM oauth_clients WHERE created_ip_bucket = ? AND created_at > ?) < ?`;
+  const rateBinds = [bucket, windowStart, MAX_REGISTRATIONS_PER_NETWORK];
+  const [evicted, inserted] = await db.batch([
+    // At capacity, make room by evicting the least recently used clients
+    // that no grant depends on. A rate-limited request evicts nothing.
+    db.prepare(`
+      DELETE FROM oauth_clients WHERE ${underRateLimit} AND client_id IN (
+        SELECT c.client_id FROM oauth_clients c
+        WHERE NOT EXISTS (${activeGrantForClientSql('c.client_id')})
+        ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
+        LIMIT MAX(0, (SELECT COUNT(*) FROM oauth_clients) - ? + 1)
+      )
+    `).bind(...rateBinds, MAX_REGISTERED_CLIENTS),
+    db.prepare(`
+      INSERT INTO oauth_clients
+        (client_id, client_secret_hash, client_name, client_uri, redirect_uris,
+         token_endpoint_auth_method, created_ip_bucket, created_at, last_used_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL
+      WHERE ${underRateLimit} AND (SELECT COUNT(*) FROM oauth_clients) < ?
+    `).bind(
+      clientId,
+      secretHash,
+      clientName,
+      clientUri,
+      JSON.stringify(redirectUris),
+      authMethod,
+      bucket,
+      now.toISOString(),
+      ...rateBinds,
+      MAX_REGISTERED_CLIENTS,
+    ),
+  ]);
+  if (Number(inserted.meta.changes ?? 0) !== 1) {
+    // Nothing was evicted for a rate-limited request, so evictions here mean
+    // the network was under its limit and the table is full of clients that
+    // grants still depend on.
+    const rateLimited = Number(evicted.meta.changes ?? 0) === 0 && await networkAtLimit(db, bucket, windowStart);
+    return rateLimited
+      ? { ok: false, status: 429, error: { error: 'slow_down', description: 'Too many client registrations, try again later' } }
+      : { ok: false, status: 503, error: { error: 'temporarily_unavailable', description: 'Client registration limit reached' } };
+  }
 
   return {
     ok: true,
@@ -222,6 +229,13 @@ export async function registerClient(
       response_types: ['code'],
     },
   };
+}
+
+async function networkAtLimit(db: D1Database, bucket: string, windowStart: string): Promise<boolean> {
+  const recent = await db.prepare(`
+    SELECT COUNT(*) AS count FROM oauth_clients WHERE created_ip_bucket = ? AND created_at > ?
+  `).bind(bucket, windowStart).first<{ count: number }>();
+  return (recent?.count ?? 0) >= MAX_REGISTRATIONS_PER_NETWORK;
 }
 
 // A subquery correlated on `clientIdColumn`: a row exists while some

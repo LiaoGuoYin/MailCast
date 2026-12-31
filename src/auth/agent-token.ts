@@ -408,7 +408,7 @@ export async function revealAgentToken(
 export function copyUnavailableMessage(state: AgentTokenSummary['copy_state']): string {
   if (state === 'legacy') return '此 Token 只保存了哈希（创建于旧版本，或创建时未配置 TOKEN_VAULT_KEY），无法再次显示。可以用相同权限生成一个可复制的新 Token，原 Token 不受影响。';
   if (state === 'key_changed') return 'TOKEN_VAULT_KEY 已更换，无法解密此 Token（Token 本身仍然有效）。可以用相同权限生成一个可复制的新 Token。';
-  if (state === 'vault_disabled') return '未配置有效的 TOKEN_VAULT_KEY，复制功能已停用（Token 本身仍然有效）。在 Cloudflare 中配置该 Secret 并重新部署后即可复制。';
+  if (state === 'vault_disabled') return '未配置有效的 TOKEN_VAULT_KEY，复制功能已停用（Token 本身仍然有效）。在 Cloudflare 中配置该 Secret 后，之前加密保存的 Token 可以再次复制；未配置期间新建的 Token 只保存了哈希，仍无法复制。';
   if (state === 'oauth') return 'OAuth 授权的凭据由客户端保管，无法复制。';
   return 'Token 无法复制';
 }
@@ -552,11 +552,23 @@ export async function touchAgentTokenUsage(
 
 export async function revokeAgentToken(db: D1Database, id: number): Promise<boolean> {
   const nowIso = new Date().toISOString();
-  const result = await db.prepare(`
-    UPDATE agent_tokens
-    SET revoked_at = ?, updated_at = ?
-    WHERE id = ? AND revoked_at IS NULL
-  `).bind(nowIso, nowIso, id).run();
+  const [result] = await db.batch([
+    db.prepare(`
+      UPDATE agent_tokens
+      SET revoked_at = ?, updated_at = ?
+      WHERE id = ? AND revoked_at IS NULL
+    `).bind(nowIso, nowIso, id),
+    // Disconnecting an OAuth client also voids its approved but not yet
+    // exchanged codes; otherwise one could still mint a fresh grant for up
+    // to the code lifetime. Static tokens have no client, so this is a no-op.
+    db.prepare(`
+      DELETE FROM oauth_codes
+      WHERE used_at IS NULL AND client_id IN (
+        SELECT oauth_client_id FROM agent_tokens
+        WHERE id = ? AND kind = 'oauth' AND revoked_at = ?
+      )
+    `).bind(id, nowIso),
+  ]);
   return Number(result.meta.changes ?? 0) > 0;
 }
 

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { decodeVaultKey, getTokenVault, sealedState, type TokenVault } from '../src/auth/token-vault';
 
@@ -7,7 +8,8 @@ function randomKey(bytes = 32): string {
   return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString('base64');
 }
 const KEY = randomKey();
-const FAKE_HEX_KEY = '0123456789abcdef'.repeat(4);
+// Deterministic and public, so obviously not a real key.
+const FAKE_HEX_KEY = createHash('sha256').update('mailcast-test-vault-key').digest('hex');
 const TOKEN = `mc_${'v'.repeat(43)}`;
 
 async function vaultFor(key: string): Promise<TokenVault> {
@@ -87,6 +89,11 @@ describe('token vault', () => {
     expect(await getTokenVault({ TOKEN_VAULT_KEY: randomKey(16) })).toEqual({ status: 'invalid', vault: null });
     expect(await getTokenVault({ TOKEN_VAULT_KEY: 'not a key, just a passphrase!' })).toEqual({ status: 'invalid', vault: null });
     expect(decodeVaultKey(`${FAKE_HEX_KEY}0`)).toBeNull();
+    // 48 hex digits are 24 bytes, even though they also parse as base64.
+    expect(decodeVaultKey(FAKE_HEX_KEY.slice(0, 48))).toBeNull();
+    // Long enough, but placeholders rather than random bytes.
+    expect(decodeVaultKey('A'.repeat(44))).toBeNull();
+    expect(decodeVaultKey('0123456789abcdef'.repeat(4))).toBeNull();
   });
 
   it('refuses a key that equals ADMIN_PASSWORD', async () => {

@@ -49,7 +49,8 @@ oauthConsentRoutes.post('/preview', async (c) => {
     c.env.DB.prepare(`
       SELECT COUNT(*) AS count FROM agent_tokens
       WHERE kind = 'oauth' AND oauth_client_id = ? AND revoked_at IS NULL
-    `).bind(request.client.clientId).first<{ count: number }>(),
+        AND (expires_at IS NULL OR expires_at > ?)
+    `).bind(request.client.clientId, new Date().toISOString()).first<{ count: number }>(),
   ]);
   return c.json({
     client: describeClient(request),

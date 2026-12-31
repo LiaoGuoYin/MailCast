@@ -197,7 +197,7 @@ const agentsView = (() => {
 
   function copyNote(token: AgentTokenSummary): string {
     if (token.copy_state === 'legacy') {
-      return '<p class="mcp-token-note">创建于旧版本，只保存了哈希，无法再次复制。可以按相同权限生成一个可复制的新 Token，原 Token 继续有效。</p>';
+      return '<p class="mcp-token-note">只保存了哈希（创建于旧版本，或创建时未配置 TOKEN_VAULT_KEY），无法再次复制。可以按相同权限生成一个可复制的新 Token，原 Token 继续有效。</p>';
     }
     if (token.copy_state === 'key_changed') {
       return '<p class="mcp-token-note">TOKEN_VAULT_KEY 更换后无法解密，Token 本身仍然有效。可以按相同权限生成一个可复制的新 Token。</p>';

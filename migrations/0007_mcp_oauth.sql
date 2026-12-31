@@ -68,15 +68,21 @@ CREATE TABLE oauth_tokens (
   scopes TEXT NOT NULL DEFAULT '[]',
   expires_at TEXT NOT NULL,
   -- Refresh tokens rotate on use. Presenting a rotated one again within a
-  -- short grace window is treated as a retry after a lost response (at most
-  -- reuse_count times); after the window it means the token leaked, and the
-  -- whole grant is revoked.
+  -- short grace window, while its successor is unused, is treated as a retry
+  -- after a lost response (counted in reuse_count). After the window, once the
+  -- successor was used, or when a superseded successor shows up, it means the
+  -- token leaked, and the whole grant is revoked.
   rotated_at TEXT,
   rotation_id TEXT,
   reuse_count INTEGER NOT NULL DEFAULT 0,
+  -- The refresh token this row was minted from (NULL for the first pair of a
+  -- grant). A retry revokes the earlier successors of the same parent, so a
+  -- grant only ever has one live refresh chain.
+  parent_hash TEXT,
   revoked_at TEXT,
   created_at TEXT NOT NULL
 );
 
 CREATE INDEX idx_oauth_tokens_grant ON oauth_tokens(grant_id, kind);
 CREATE INDEX idx_oauth_tokens_expires ON oauth_tokens(expires_at);
+CREATE INDEX idx_oauth_tokens_parent ON oauth_tokens(parent_hash);

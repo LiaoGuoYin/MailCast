@@ -21,6 +21,7 @@ const VERSION = 'v1';
 const HKDF_SALT = encoder.encode('mailcast:agent-token-vault');
 const IV_BYTES = 12;
 const MIN_KEY_BYTES = 32;
+const MIN_DISTINCT_KEY_BYTES = 16;
 const HEX_KEY_RE = /^[0-9a-fA-F]+$/;
 const BASE64_KEY_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
 
@@ -52,7 +53,10 @@ export function decodeVaultKey(raw: string): Uint8Array | null {
   const value = raw.trim();
   if (!value) return null;
   let bytes: Uint8Array | null = null;
-  if (HEX_KEY_RE.test(value) && value.length % 2 === 0 && value.length >= MIN_KEY_BYTES * 2) {
+  if (HEX_KEY_RE.test(value)) {
+    // A pure-hex value is only ever read as hex. Falling back to base64
+    // would accept a 48-digit hex string (24 bytes) as 36 "bytes" of key.
+    if (value.length % 2 !== 0) return null;
     bytes = new Uint8Array(value.length / 2);
     for (let i = 0; i < bytes.length; i += 1) bytes[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
   } else if (BASE64_KEY_RE.test(value)) {
@@ -62,7 +66,11 @@ export function decodeVaultKey(raw: string): Uint8Array | null {
       bytes = null;
     }
   }
-  return bytes && bytes.length >= MIN_KEY_BYTES ? bytes : null;
+  if (!bytes || bytes.length < MIN_KEY_BYTES) return null;
+  // Not an entropy measurement, only a guard against placeholders such as
+  // 'aaaa…' or a short repeated pattern: 32 random bytes almost always hold
+  // about 30 distinct values.
+  return new Set(bytes).size >= MIN_DISTINCT_KEY_BYTES ? bytes : null;
 }
 
 export async function getTokenVault(env: VaultEnv): Promise<TokenVaultState> {

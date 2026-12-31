@@ -312,9 +312,11 @@ function createInMemoryMcpDb(initial?: {
       };
       return stmt;
     }),
+    // Like D1, one result per statement.
     batch: vi.fn(async (statements: Array<{ run: () => Promise<unknown> }>) => {
-      for (const stmt of statements) await stmt.run();
-      return [];
+      const results: unknown[] = [];
+      for (const stmt of statements) results.push(await stmt.run());
+      return results;
     }),
   };
 

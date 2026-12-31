@@ -228,6 +228,16 @@ describe('dynamic client registration', () => {
     expect((await register({}, '203.0.113.5')).res.status).toBe(201);
   });
 
+  it('holds the per-network limit under concurrent registrations', async () => {
+    const results = await Promise.all(
+      Array.from({ length: MAX_REGISTRATIONS_PER_NETWORK + 10 }, () => register({}, '203.0.113.9')),
+    );
+    const statuses = results.map(({ res }) => res.status);
+    expect(statuses.filter((status) => status === 201)).toHaveLength(MAX_REGISTRATIONS_PER_NETWORK);
+    expect(statuses.filter((status) => status === 429)).toHaveLength(10);
+    expect(await db.prepare('SELECT COUNT(*) AS n FROM oauth_clients').first('n')).toBe(MAX_REGISTRATIONS_PER_NETWORK);
+  });
+
   it('buckets IPv6 by /64', async () => {
     expect(networkBucket('2001:db8:1:2::1')).toBe('2001:db8:1:2::/64');
     expect(networkBucket('2001:0db8:0001:0002:ffff:ffff:ffff:ffff')).toBe('2001:db8:1:2::/64');
@@ -252,6 +262,10 @@ describe('dynamic client registration', () => {
     expect((await register()).res.status).toBe(201);
     expect(await count()).toBe(MAX_REGISTERED_CLIENTS);
     expect(await db.prepare('SELECT 1 AS x FROM oauth_clients WHERE client_id = ?').bind(liveClient).first('x')).toBe(1);
+    // Concurrent registrations at the cap still evict one-for-one.
+    const burst = await Promise.all(Array.from({ length: 5 }, (_, i) => register({}, `198.51.100.${i + 1}`)));
+    expect(burst.map(({ res }) => res.status)).toEqual([201, 201, 201, 201, 201]);
+    expect(await count()).toBe(MAX_REGISTERED_CLIENTS);
 
     // With every client backing a live grant, registration is refused rather
     // than evicting a working connection.
@@ -374,6 +388,11 @@ describe('consent', () => {
     expect(body.scopes_requested).toBe(false);
     expect(body.requested_scopes).toEqual(['mail:read', 'mail:send']);
     expect(body.existing_grants).toBe(1);
+
+    // A lapsed grant is no longer something the new consent replaces.
+    await db.prepare("UPDATE agent_tokens SET expires_at = '2000-01-01T00:00:00.000Z' WHERE kind = 'oauth'").run();
+    const lapsed = await admin('/api/settings/mcp/oauth/preview', { query: await authorizeQuery(clientId, challenge) });
+    expect((await lapsed.json() as { existing_grants: number }).existing_grants).toBe(0);
   });
 
   it('refuses to grant scopes beyond what the client requested', async () => {
@@ -643,7 +662,9 @@ describe('refresh tokens', () => {
     }
     // The budget is spent: refused, but inside the window nothing is revoked.
     expect((await refresh()).status).toBe(400);
-    expect((await mcp(lost.access_token, 'initialize')).status).toBe(200);
+    // Each retry supersedes the pair before it, so one chain stays live.
+    expect((await mcp(lost.access_token, 'initialize')).status).toBe(401);
+    expect((await mcp(retried[0].access_token, 'initialize')).status).toBe(401);
     const latest = retried[retried.length - 1];
     expect((await mcp(latest.access_token, 'initialize')).status).toBe(200);
     const audit = await auditText();
@@ -653,6 +674,55 @@ describe('refresh tokens', () => {
     // The successor from the last retry keeps rotating normally.
     const onward = await form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: latest.refresh_token, client_id: clientId });
     expect(onward.status).toBe(200);
+  });
+
+  it('revokes the grant when a rotated token is replayed after its successor was used, even inside the window', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { clientId, tokens } = await connect();
+    const refresh = async (refreshToken: string) => form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId });
+    const r1 = await (await refresh(tokens.refresh_token)).json() as { refresh_token: string };
+    vi.setSystemTime(Date.now() + 5_000);
+    const r2Res = await refresh(r1.refresh_token);
+    expect(r2Res.status).toBe(200);
+    const r2 = await r2Res.json() as { access_token: string; refresh_token: string };
+    vi.setSystemTime(Date.now() + 5_000);
+
+    // The client demonstrably received R1, so R0 coming back is a thief.
+    expect((await refresh(tokens.refresh_token)).status).toBe(400);
+    expect((await mcp(r2.access_token, 'initialize')).status).toBe(401);
+    expect((await refresh(r2.refresh_token)).status).toBe(400);
+    const reuse = await db.prepare("SELECT details FROM audit_logs WHERE action = 'auth.oauth.refresh_reuse'").first<{ details: string }>();
+    expect(JSON.parse(reuse?.details ?? '{}').revoked).toBe(true);
+  });
+
+  it('revokes the grant when a successor superseded by a retry shows up', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { clientId, tokens } = await connect();
+    const refresh = async (refreshToken: string) => form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId });
+    // A thief replays R0 inside the window; the real client still holds R1.
+    const r1 = await (await refresh(tokens.refresh_token)).json() as { refresh_token: string };
+    vi.setSystemTime(Date.now() + 5_000);
+    const forked = await (await refresh(tokens.refresh_token)).json() as { access_token: string; refresh_token: string };
+    expect((await mcp(forked.access_token, 'initialize')).status).toBe(200);
+
+    // R1 was superseded; its use means two parties hold the chain.
+    expect((await refresh(r1.refresh_token)).status).toBe(400);
+    expect((await mcp(forked.access_token, 'initialize')).status).toBe(401);
+    expect((await refresh(forked.refresh_token)).status).toBe(400);
+  });
+
+  it('never keeps two refresh chains alive for one grant', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { clientId, tokens } = await connect();
+    const refresh = async (refreshToken: string) => form('/api/oauth/token', { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId });
+    await refresh(tokens.refresh_token);
+    vi.setSystemTime(Date.now() + 5_000);
+    await refresh(tokens.refresh_token);
+    const live = await db.prepare(`
+      SELECT COUNT(*) AS n FROM oauth_tokens
+      WHERE kind = 'refresh' AND revoked_at IS NULL AND rotated_at IS NULL
+    `).first('n');
+    expect(live).toBe(1);
   });
 
   it('leaves the refresh token unrotated when the rotation transaction fails', async () => {
@@ -749,6 +819,20 @@ describe('revocation', () => {
     const { json: other } = await register();
     await form('/api/oauth/revoke', { token: tokens.refresh_token, client_id: String(other.client_id) });
     expect((await mcp(tokens.access_token, 'initialize')).status).toBe(200);
+  });
+
+  it('disconnecting a grant also voids the client’s pending authorization codes', async () => {
+    const { clientId } = await connect();
+    const { verifier, challenge } = await pkcePair();
+    const approve = await admin('/api/settings/mcp/oauth/approve', { query: await authorizeQuery(clientId, challenge), policy: READ_POLICY });
+    const code = new URL((await approve.json() as { redirect_to: string }).redirect_to).searchParams.get('code') ?? '';
+    const row = await db.prepare("SELECT id FROM agent_tokens WHERE kind = 'oauth'").first<{ id: number }>();
+    expect((await admin(`/api/settings/mcp/tokens/${row?.id}/revoke`)).status).toBe(200);
+    const res = await form('/api/oauth/token', {
+      grant_type: 'authorization_code', code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier,
+    });
+    expect(res.status).toBe(400);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM agent_tokens WHERE kind = 'oauth' AND revoked_at IS NULL").first('n')).toBe(0);
   });
 
   it('disconnecting in the console kills access and refresh tokens', async () => {

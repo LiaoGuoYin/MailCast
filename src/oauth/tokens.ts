@@ -27,8 +27,10 @@ const REFRESH_TOKEN_RE = /^mcr_[A-Za-z0-9_-]{43}$/;
 const CODE_RE = /^mco_[A-Za-z0-9_-]{43}$/;
 // A refresh whose response was lost (timeout, dropped connection) leaves the
 // client holding a rotated token. Inside this window, presenting it again
-// mints a fresh pair, at most REFRESH_RETRY_LIMIT times; after the window,
-// reuse means the token leaked and the whole grant is revoked.
+// mints a fresh pair, at most REFRESH_RETRY_LIMIT times, and revokes the pair
+// the lost response carried. Once that successor has itself been used the
+// response clearly arrived, so reuse means the token leaked; the same holds
+// after the window. Either way the whole grant is revoked.
 export const REFRESH_REUSE_GRACE_MS = 60 * 1000;
 export const REFRESH_RETRY_LIMIT = 2;
 
@@ -268,12 +270,23 @@ export async function refreshAccessToken(
   if (row.client_id !== input.clientId) return invalidGrant('Refresh token was issued to another client');
 
   const nowIso = now.toISOString();
-  if (row.revoked_at) return invalidGrant('Refresh token was revoked');
+  if (row.revoked_at) {
+    // While the grant is still live, the only way a refresh token is revoked
+    // is a retry superseding it. Its holder and the retrying client cannot
+    // both be the real client, so the grant goes; without this, a thief who
+    // replayed the parent first would keep the chain and lock the client out.
+    const revoked = await revokeGrant(db, row.grant_id, nowIso);
+    return revoked
+      ? { ...invalidGrant('Refresh token was revoked'), event: { kind: 'refresh_reuse', grantId: row.grant_id, clientId: row.client_id, revoked } }
+      : invalidGrant('Refresh token was revoked');
+  }
   if (row.expires_at <= nowIso) return invalidGrant('Refresh token expired');
   if (input.resource !== null && normalizeResource(input.resource) !== row.resource) {
     return { ok: false, error: { error: 'invalid_target', description: 'resource does not match the grant' } };
   }
-  if (row.rotated_at && !withinGrace(row.rotated_at, now)) return refreshReuse(db, row, nowIso);
+  if (row.rotated_at && (!withinGrace(row.rotated_at, now) || await successorRotated(db, tokenHash))) {
+    return refreshReuse(db, row, nowIso);
+  }
 
   const grant = await activeGrant(db, row.grant_id, nowIso);
   if (!grant) return invalidGrant('The authorization was revoked or expired');
@@ -289,31 +302,47 @@ export async function refreshAccessToken(
   // concurrent one writes nothing.
   const rotationId = randomCredential('');
   const pair = await mintTokenPair({ scopes: granted, accessScopes, grantExpiresAt: grant.expires_at }, now);
-  const rotate = row.rotated_at
-    // Retry after a lost response: the token was already rotated inside the
-    // grace window. Count the retry instead of rotating again.
-    ? db.prepare(`
+  const guard = { sql: 'EXISTS (SELECT 1 FROM oauth_tokens WHERE token_hash = ? AND rotation_id = ?)', binds: [tokenHash, rotationId] };
+  const statements: D1PreparedStatement[] = row.rotated_at
+    ? [
+      // Retry after a lost response: the token was already rotated inside
+      // the grace window and its successor is still unused. Count the retry
+      // instead of rotating again. The successor check sits in the guard so
+      // a successor refreshed concurrently wins.
+      db.prepare(`
         UPDATE oauth_tokens SET reuse_count = reuse_count + 1, rotation_id = ?
         WHERE token_hash = ? AND rotated_at IS NOT NULL AND rotated_at > ?
           AND revoked_at IS NULL AND reuse_count < ?
-      `).bind(rotationId, tokenHash, new Date(now.getTime() - REFRESH_REUSE_GRACE_MS).toISOString(), REFRESH_RETRY_LIMIT)
-    : db.prepare(`
+          AND NOT ${SUCCESSOR_ROTATED_SQL}
+      `).bind(rotationId, tokenHash, new Date(now.getTime() - REFRESH_REUSE_GRACE_MS).toISOString(), REFRESH_RETRY_LIMIT, tokenHash),
+      // The pair from the lost response is superseded. Without this, a
+      // stolen parent replayed inside the window would fork a second refresh
+      // chain that lives as long as the grant.
+      db.prepare(`
+        UPDATE oauth_tokens SET revoked_at = ?
+        WHERE parent_hash = ? AND revoked_at IS NULL AND ${guard.sql}
+      `).bind(nowIso, tokenHash, ...guard.binds),
+    ]
+    : [
+      db.prepare(`
         UPDATE oauth_tokens SET rotated_at = ?, rotation_id = ?
         WHERE token_hash = ? AND rotated_at IS NULL AND revoked_at IS NULL
-      `).bind(nowIso, rotationId, tokenHash);
-  const guard = { sql: 'EXISTS (SELECT 1 FROM oauth_tokens WHERE token_hash = ? AND rotation_id = ?)', binds: [tokenHash, rotationId] };
-  const tokenInsert = { clientId: row.client_id, resource: row.resource, nowIso };
+      `).bind(nowIso, rotationId, tokenHash),
+    ];
+  const tokenInsert = { clientId: row.client_id, resource: row.resource, nowIso, parentHash: tokenHash };
   const results = await db.batch([
-    rotate,
+    ...statements,
     insertTokenStatement(db, pair.access, tokenInsert, { grantId: row.grant_id, guard }),
     insertTokenStatement(db, pair.refresh, tokenInsert, { grantId: row.grant_id, guard }),
   ]);
 
   if (Number(results[0].meta.changes ?? 0) !== 1) {
-    // Lost a race, or the retry budget is spent. Inside the window that is
-    // not evidence of theft, so nothing is revoked.
+    // Lost a race, or the retry budget is spent. Inside the window, with the
+    // successor unused, that is not evidence of theft, so nothing is revoked.
     const fresh = await readRefreshToken(db, tokenHash);
-    if (fresh?.rotated_at && !withinGrace(fresh.rotated_at, now)) return refreshReuse(db, fresh, nowIso);
+    if (fresh?.rotated_at && (!withinGrace(fresh.rotated_at, now) || await successorRotated(db, tokenHash))) {
+      return refreshReuse(db, fresh, nowIso);
+    }
     return {
       ...invalidGrant('Refresh token was already used'),
       event: { kind: 'refresh_reuse', grantId: row.grant_id, clientId: row.client_id, revoked: false },
@@ -333,6 +362,17 @@ async function readRefreshToken(db: D1Database, tokenHash: string): Promise<Stor
     FROM oauth_tokens
     WHERE token_hash = ? AND kind = 'refresh'
   `).bind(tokenHash).first<StoredTokenRow>();
+}
+
+// True once a refresh token minted from this one has been rotated in turn:
+// the client received the earlier response and moved on.
+const SUCCESSOR_ROTATED_SQL = `EXISTS (
+  SELECT 1 FROM oauth_tokens s
+  WHERE s.parent_hash = ? AND s.kind = 'refresh' AND s.rotated_at IS NOT NULL)`;
+
+async function successorRotated(db: D1Database, tokenHash: string): Promise<boolean> {
+  const row = await db.prepare(`SELECT ${SUCCESSOR_ROTATED_SQL} AS used`).bind(tokenHash).first<{ used: number }>();
+  return Boolean(row?.used);
 }
 
 function withinGrace(rotatedAt: string, now: Date): boolean {
@@ -395,7 +435,7 @@ async function mintTokenPair(
 
 const TOKEN_INSERT_COLUMNS = `
   token_hash, kind, grant_id, client_id, resource, scopes, expires_at,
-  rotated_at, rotation_id, reuse_count, revoked_at, created_at`;
+  rotated_at, rotation_id, reuse_count, revoked_at, created_at, parent_hash`;
 
 // The grant is either known (refresh) or the row the same batch just
 // inserted under a placeholder hash (code exchange). Either way the insert
@@ -403,22 +443,22 @@ const TOKEN_INSERT_COLUMNS = `
 function insertTokenStatement(
   db: D1Database,
   token: MintedToken,
-  meta: { clientId: string; resource: string; nowIso: string },
+  meta: { clientId: string; resource: string; nowIso: string; parentHash?: string },
   grant: { grantId: number; guard: { sql: string; binds: unknown[] } } | { placeholderHash: string },
 ): D1PreparedStatement {
   const values = [JSON.stringify(token.scopes), token.expiresAt];
   if ('placeholderHash' in grant) {
     return db.prepare(`
       INSERT INTO oauth_tokens (${TOKEN_INSERT_COLUMNS})
-      SELECT ?, ?, a.id, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?
+      SELECT ?, ?, a.id, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?
       FROM agent_tokens a WHERE a.token_hash = ?
-    `).bind(token.hash, token.kind, meta.clientId, meta.resource, ...values, meta.nowIso, grant.placeholderHash);
+    `).bind(token.hash, token.kind, meta.clientId, meta.resource, ...values, meta.nowIso, meta.parentHash ?? null, grant.placeholderHash);
   }
   return db.prepare(`
     INSERT INTO oauth_tokens (${TOKEN_INSERT_COLUMNS})
-    SELECT ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?
+    SELECT ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?
     WHERE ${grant.guard.sql}
-  `).bind(token.hash, token.kind, grant.grantId, meta.clientId, meta.resource, ...values, meta.nowIso, ...grant.guard.binds);
+  `).bind(token.hash, token.kind, grant.grantId, meta.clientId, meta.resource, ...values, meta.nowIso, meta.parentHash ?? null, ...grant.guard.binds);
 }
 
 // ---- Verification at the MCP endpoint ----
