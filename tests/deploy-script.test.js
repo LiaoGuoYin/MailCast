@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import {
   assertCleanWorkingTree,
   assertReservedArgsAvailable,
@@ -8,6 +11,7 @@ import {
   d1DatabaseIdFrom,
   deployArgsFrom,
   isTemplateMode,
+  keepingFile,
   liveVersionIdFrom,
   migrationArgs,
   migrationConfigFor,
@@ -98,6 +102,25 @@ describe('template-mode deploy', () => {
     };
     expect(d1DatabaseIdFrom(view)).toBe('db-id');
     expect(d1DatabaseIdFrom({ resources: { bindings: [] } })).toBeUndefined();
+  });
+
+  it('restores the shared template after Wrangler writes resource IDs into it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mailcast-deploy-'));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const path = join(dir, 'wrangler.toml');
+      writeFileSync(path, 'binding = "OAUTH_KV"\n');
+      const provision = async () => {
+        writeFileSync(path, 'binding = "OAUTH_KV"\nid = "instance-id"\n');
+        return 1;
+      };
+      // The exit code passes through, so a failed deploy is restored as well.
+      expect(await keepingFile(path, provision)).toBe(1);
+      expect(readFileSync(path, 'utf8')).toBe('binding = "OAUTH_KV"\n');
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true });
+    }
   });
 
   it('writes a minimal migration config for the live database', () => {

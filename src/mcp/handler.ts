@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { requestIp } from '../audit';
-import { touchAgentTokenUsage, verifyAgentToken } from '../auth/agent-token';
+import { touchAgentTokenUsage } from '../auth/agent-token';
+import { authenticateMcpRequest, mcpAuthChallenge } from '../oauth';
 import { getMcpSettings } from '../settings';
 import type { Env } from '../types';
 import { APP_VERSION } from '../version';
@@ -43,12 +44,6 @@ function jsonRpcError(
     id,
     error: { code, message, ...(data !== undefined ? { data } : {}) },
   };
-}
-
-function extractBearerToken(header: string | undefined): string {
-  if (!header) return '';
-  const match = header.match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : '';
 }
 
 function isOriginAllowed(request: Request): boolean {
@@ -100,13 +95,12 @@ export function createMcpRoutes(options: CreateMcpRoutesOptions = {}) {
       return c.json({ error: 'Method Not Allowed' }, 405, { Allow: 'POST' });
     }
 
-    const rawToken = extractBearerToken(c.req.header('Authorization'));
-    const principal = rawToken ? await verifyAgentToken(c.env.DB, rawToken) : null;
+    const principal = await authenticateMcpRequest(c.req.raw, c.env);
     if (!principal) {
       return c.json(
         { error: 'Unauthorized' },
         401,
-        { 'WWW-Authenticate': 'Bearer realm="mailcast-mcp"' },
+        { 'WWW-Authenticate': mcpAuthChallenge(c.req.raw) },
       );
     }
 

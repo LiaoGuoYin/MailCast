@@ -328,6 +328,7 @@ export interface AgentTokenSummary {
   name: string;
   kind: 'static' | 'oauth';
   token_hint: string;
+  copyable: boolean;
   scopes: AgentScope[];
   prefixes: string[];
   allow_plus_tags: boolean;
@@ -359,15 +360,35 @@ export interface McpAdminResponse {
     receive_domain: string;
   };
   endpoint_path: string;
+  // TOKEN_VAULT_KEY state: static tokens can be copied again only when 'ready'.
+  token_vault: 'ready' | 'missing' | 'invalid';
   usage: {
     instance_day_used: number;
   };
 }
 
-// POST /settings/mcp/tokens
+// POST /settings/mcp/tokens, /settings/mcp/tokens/:id/reveal
 export interface CreatedAgentTokenResponse {
   token: string;
   item: AgentTokenSummary;
+}
+
+// POST /settings/mcp/oauth/preview
+export interface OAuthConsentPreview {
+  client: {
+    client_name: string;
+    redirect_host: string;
+  };
+  // Every scope when the client named none; scopes_requested tells the two apart.
+  requested_scopes: AgentScope[];
+  scopes_requested: boolean;
+  resource: string;
+  mcp_enabled: boolean;
+}
+
+// POST /settings/mcp/oauth/approve, /settings/mcp/oauth/deny
+export interface OAuthDecisionResponse {
+  redirect_to: string;
 }
 
 // GET /logs

@@ -50,7 +50,9 @@ Claude Code、Codex 跑自动化测试或注册流程时，卡在「去邮箱看
 | `send_email` / `reply_email` | 从授权前缀发信或回复，带幂等键防重复 |
 | `list_sent_emails` | 查看自己发出的邮件及状态 |
 
-每个 Token 单独限定：可访问的前缀（可选允许 `prefix+tag` 子地址）、读 / 发权限、收件人白名单、每小时与每日发信上限。完整 Token 只在创建时显示一次。
+每个 Token 单独限定：可访问的前缀（可选允许 `prefix+tag` 子地址）、读 / 发权限、收件人白名单、每小时与每日发信上限。配置 `TOKEN_VAULT_KEY` 后，Token 可以随时再次复制；否则只在创建时显示一次。
+
+ChatGPT 等云端连接器使用 OAuth：服务器地址填 `https://<你的域名>/mcp`，Client ID 和 Client Secret 留空，再在 MailCast 控制台确认权限。详见 [DEPLOYMENT.md](./DEPLOYMENT.md#mcp-的-oauth-授权)。
 
 ![Agent 接入页：MCP 端点、客户端配置和按前缀授权的 Token 列表](./docs/images/agents.png)
 

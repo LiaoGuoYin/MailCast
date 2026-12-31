@@ -200,6 +200,21 @@ async function migrateLiveDatabase(wrangler, workerName, databaseId, projectRoot
   }
 }
 
+// After provisioning a resource, an interactive Wrangler writes its ID into the
+// config. The template is shared by every instance, so a committed ID would bind
+// the others to this instance's data. Later deploys inherit the live binding.
+export async function keepingFile(path, action) {
+  const original = readFileSync(path);
+  try {
+    return await action();
+  } finally {
+    if (!readFileSync(path).equals(original)) {
+      writeFileSync(path, original);
+      console.log('已还原 wrangler.toml：模板由所有实例共用，不保存资源 ID');
+    }
+  }
+}
+
 function run(command, args, cwd) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd, stdio: 'inherit' });
@@ -243,11 +258,14 @@ async function main() {
   };
   const deploy = async () => {
     console.log(`部署 MailCast v${packageJson.version} (${shortCommit})`);
-    exitOnFailure(await run(wrangler, [
+    const runDeploy = () => run(wrangler, [
       'deploy', ...finalDeployArgs,
       '--tag', tag,
       '--message', `MailCast v${packageJson.version} (${shortCommit})`,
-    ], projectRoot));
+    ], projectRoot);
+    exitOnFailure(templateMode
+      ? await keepingFile(join(projectRoot, 'wrangler.toml'), runDeploy)
+      : await runDeploy());
   };
   const migrate = async (databaseId) => {
     exitOnFailure(await migrateLiveDatabase(wrangler, workerName, databaseId, projectRoot));

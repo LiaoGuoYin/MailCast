@@ -6,9 +6,11 @@ import {
   listAgentTokens,
   normalizeAgentTokenId,
   parseCreateAgentTokenInput,
+  revealAgentToken,
   revokeAgentToken,
   revokeAllAgentTokens,
 } from '../auth/agent-token';
+import { getTokenVault } from '../auth/token-vault';
 import {
   getEmailSenderConfig,
   getMcpSettings,
@@ -25,10 +27,11 @@ import type { Env } from '../types';
 export const mcpAdminRoutes = new Hono<{ Bindings: Env }>();
 
 mcpAdminRoutes.get('/', async (c) => {
+  const { status: vaultStatus, vault } = await getTokenVault(c.env);
   const [settings, tokens, knownPrefixes, senderConfig, latestToAddr, instanceDayUsed] =
     await Promise.all([
       getMcpSettings(c.env.DB),
-      listAgentTokens(c.env.DB),
+      listAgentTokens(c.env.DB, vault),
       listKnownPrefixes(c.env.DB),
       getEmailSenderConfig(c.env.DB, c.env.EMAIL_FROM_ADDRESS),
       latestReceivingAddress(c.env.DB),
@@ -41,6 +44,7 @@ mcpAdminRoutes.get('/', async (c) => {
   return c.json({
     settings,
     tokens,
+    token_vault: vaultStatus,
     known_prefixes: knownPrefixes,
     domains: {
       send_domain: sendDomain,
@@ -99,7 +103,8 @@ mcpAdminRoutes.post('/tokens', async (c) => {
     return c.json({ error: parsed.error }, 400);
   }
 
-  const created = await createAgentToken(c.env.DB, parsed.data);
+  const { vault } = await getTokenVault(c.env);
+  const created = await createAgentToken(c.env.DB, parsed.data, vault);
 
   await safeRecordAuditLog(c.env.DB, {
     category: 'auth',
@@ -138,6 +143,31 @@ mcpAdminRoutes.post('/tokens/revoke-all', async (c) => {
     ipAddress: requestIp(c.req.raw),
   });
   return c.json({ success: true, revoked_count: revokedCount });
+});
+
+mcpAdminRoutes.post('/tokens/:id/reveal', async (c) => {
+  const id = normalizeAgentTokenId(c.req.param('id'));
+  if (id === null) {
+    return c.json({ error: '无效的 Token ID' }, 400);
+  }
+
+  const { vault } = await getTokenVault(c.env);
+  const revealed = await revealAgentToken(c.env.DB, id, vault);
+  if (!revealed) {
+    return c.json({ error: '该 Token 无法再次复制，请新建一个；原 Token 继续有效' }, 409);
+  }
+
+  await safeRecordAuditLog(c.env.DB, {
+    category: 'auth',
+    action: 'auth.agent_token.reveal',
+    status: 'success',
+    actor: 'admin',
+    targetType: 'agent_token',
+    targetId: id,
+    summary: `已读取 Agent Token「${revealed.item.name}」用于复制`,
+    ipAddress: requestIp(c.req.raw),
+  });
+  return c.json(revealed);
 });
 
 mcpAdminRoutes.post('/tokens/:id/revoke', async (c) => {

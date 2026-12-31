@@ -10,6 +10,7 @@ import { logsView } from './logs-view.js';
 import { settingsView } from './settings-view.js';
 import { agentsView } from './agents-view.js';
 import { sentView } from './sent-view.js';
+import { openOAuthConsentIfRequested } from './oauth-consent.js';
 
 // ═══════════════════════════════════════════════
 // MailCast — console app
@@ -101,6 +102,7 @@ function relTime(str: string | null | undefined): string {
 }
 
 async function copyText(text: string, label = '内容'): Promise<void> {
+  let copied = true;
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -110,10 +112,12 @@ async function copyText(text: string, label = '内容'): Promise<void> {
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
+    copied = document.execCommand('copy');
     ta.remove();
   }
-  toast(`${label}已复制`, 'success');
+  // A false "copied" would leave a stale clipboard to be pasted into a client config.
+  if (copied) toast(`${label}已复制`, 'success');
+  else toast(`${label}复制失败，请手动选中复制`, 'error');
 }
 
 function formatBytes(bytes: number): string {
@@ -419,6 +423,8 @@ function showApp() {
   loadActiveTab();
   if (activeTab !== 'emails') void emailsView.loadUnreadCount();
   void loadBuildMetadata();
+  // An MCP client sent the administrator here to approve an OAuth request.
+  void openOAuthConsentIfRequested();
 }
 
 let buildMetadataLoaded = false;

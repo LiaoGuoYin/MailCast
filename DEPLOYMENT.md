@@ -59,6 +59,8 @@ pnpm run deploy -- --name mailcast-smoke
 
 `keep_vars = true` 会保留控制台中设置的变量；自定义域名在控制台管理，部署不会改动。
 
+首次部署自动创建 KV 或 D1 时，Wrangler 可能把资源 ID 写进 `wrangler.toml`。部署脚本会自动还原，因为这份模板由所有实例共用。
+
 ### 4. 用本地配置部署已有实例
 
 仓库中的 `wrangler.toml` 是所有实例共用的模板，不包含 Email Sending 等实例专属配置。实例需要模板以外的 binding（例如 `send_email`）时，在仓库根目录复制一份 `wrangler.<实例>.toml`（`.gitignore` 已排除 `wrangler.*.toml`），填入该实例的配置，再通过 `-c` 指定：
@@ -73,6 +75,7 @@ pnpm run deploy -- -c wrangler.prod.toml
 - 配置文件必须放在仓库根目录：`main` 和 `assets` 的路径相对配置文件解析。
 - 本地配置要跟上模板的变化。模板新增的段落不会自动出现在本地配置里，漏掉时部署会成功，但功能静默失效。每次升级前与 `wrangler.toml` 对比，至少保证：
   - `assets.run_worker_first` 包含 `"/api/*"`、`"/mcp"` 和 `"/.well-known/oauth-*"`。缺少 `/mcp` 时，Agent MCP 请求会被静态资源层拦截并返回 `405`。
+  - 包含 `[[kv_namespaces]]` 的 `binding = "OAUTH_KV"`，不用写 ID，首次部署会自动创建。缺少时 ChatGPT 等 OAuth 连接器无法连接，固定 Token 不受影响。如果回滚后再次部署时提示命名空间已存在，用 `wrangler kv namespace list` 查到它的 ID，写进本地配置的 `id`。
   - 包含 `[triggers]` 的 `crons = ["*/15 * * * *"]`。缺少时，定时清理、邮件保留期和自动重试都不会运行。部署输出中应出现 `schedule: */15 * * * *`。
 - 本地配置中的 bindings 和 vars 必须与线上一致。`wrangler deploy` 以配置文件为准，缺少的 binding（例如 `send_email`）会从线上 Worker 中移除。不确定线上配置时，先用 `wrangler versions view <版本 ID> --name <Worker 名>` 查看当前版本的 bindings。
 - 登录账号能访问多个 Cloudflare 账户时，在配置中写明 `account_id`，避免部署到错误的账户。
@@ -292,7 +295,13 @@ wrangler d1 execute <数据库名> --remote --command "SELECT prefix, destinatio
 wrangler d1 time-travel info <数据库名>
 ```
 
-同一版本开始，`wrangler.toml` 带有每 15 分钟一次的 Cron Trigger。用本地配置部署的实例需要自行补上 `[triggers]`，见上方“用本地配置部署已有实例”。
+`0007` 只给 `agent_tokens` 加两列，用于 OAuth 授权和再次复制 Token，不改动旧数据，旧 Token 继续有效。升级步骤：
+
+1. 用本地配置部署的实例，补上 `OAUTH_KV`（见上方“用本地配置部署已有实例”）。自动部署的构建 Token 需要 KV 编辑权限。
+2. 可选：运行 `openssl rand -base64 32 | wrangler secret put TOKEN_VAULT_KEY`，启用 Token 再次复制。随时可以补。
+3. 部署。
+
+`0006` 所在版本开始，`wrangler.toml` 带有每 15 分钟一次的 Cron Trigger。用本地配置部署的实例需要自行补上 `[triggers]`，见上方“用本地配置部署已有实例”。
 
 ## 安全防护、防环与定时维护
 
@@ -301,6 +310,28 @@ wrangler d1 time-travel info <数据库名>
 - 管理端登录失败按客户端 IP 限流（15 分钟内 5 次），并有全局突发熔断（5 分钟内 50 次）。超限返回 `429 Too Many Requests` 和 `Retry-After`。
 - 「设置 → 管理密码与登录会话」显示当前有效会话数，可一键注销除当前浏览器外的所有会话。
 - Resend API Key 和 AI API Key 保存后不会回显，页面只显示尾号。
+
+### MCP 的 OAuth 授权
+
+ChatGPT 等云端连接器不能填写固定 Token，改用 OAuth 2.1：服务器地址填 `https://<控制台域名>/mcp`，Client ID 和 Client Secret 留空。连接器会自动注册并跳到控制台，由管理员确认前缀、权限和有效期。客户端名称由对方自行填写，未经验证，请以授权页显示的回调域名为准，只批准自己刚发起的连接。
+
+协议部分由 Cloudflare 官方的 [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider) 实现，客户端、授权码和 OAuth Token 存在 `OAUTH_KV`。权限、有效期、额度和吊销仍以 D1 为准，每次请求都会检查：
+
+- 在控制台「断开」或「全部吊销」立即生效，批准后还没兑换的授权码在「全部吊销」时一并作废。
+- 授权码只能兑换一次，这一点由 D1 保证。并发或重复兑换会让该授权失效，需要重新连接。
+- 同一客户端重新授权会替换它之前的授权。
+- KV 最长约 60 秒后才在各地一致。因此客户端自己发起的撤销，以及兑换后再次提交授权码触发的失效，可能延迟约 60 秒。客户端自行撤销后，控制台仍显示该授权为有效，可以手动断开。
+- Access Token 有效 1 小时；Refresh Token 每次刷新都轮换，30 天不用则失效。旧 Refresh Token 在新的首次使用前仍可重试，之后会被拒绝，但不会吊销整个授权。
+- 客户端注册后 90 天没有使用会过期，需要在 ChatGPT 中删除连接器再重新添加。
+- 客户端注册接口是公开的，限制为每个 IP 每小时 10 次、整个实例每天 100 次，以免耗尽 KV 免费写入额度。达到上限只影响新连接。
+
+### 再次复制 Token
+
+配置 `TOKEN_VAULT_KEY` Secret（`openssl rand -base64 32` 生成）后，新建的 Token 会用 AES-256-GCM 加密保存在 D1，可以随时复制，每次复制都记入审计日志。它与 `ADMIN_PASSWORD` 分开：密码熵较低，D1 泄露后可能被离线破解。
+
+- 没配置或格式无效时，新 Token 只显示一次，只保存哈希。
+- 配置前创建的 Token，以及更换密钥前创建的 Token，都无法复制，但继续有效。需要复制时新建一个，换好客户端后再吊销旧的。
+- 它没有列入 `[secrets] required`，否则没配置的实例会部署失败。`wrangler dev` 只加载列表中的键，本地测试复制时，请用一份在 `required` 中加上它的本地配置。
 
 ### 控制台安全头
 

@@ -52,7 +52,9 @@ A built-in Streamable HTTP MCP endpoint (`/mcp`), with one-click config for Clau
 | `send_email` / `reply_email` | Send or reply from a granted prefix, with idempotency keys |
 | `list_sent_emails` | List the token's own sent mail and its status |
 
-Each token is scoped separately: allowed prefixes (optionally `prefix+tag` sub-addresses), read / send permissions, a recipient allowlist, and hourly and daily send caps. The full token is shown only once, at creation.
+Each token is scoped separately: allowed prefixes (optionally `prefix+tag` sub-addresses), read / send permissions, a recipient allowlist, and hourly and daily send caps. With `TOKEN_VAULT_KEY` configured, a token can be copied again at any time; otherwise it is shown only once, at creation.
+
+Cloud connectors such as ChatGPT use OAuth: set the server URL to `https://<your-domain>/mcp`, leave the client ID and secret empty, and approve the permissions in the MailCast console. See [DEPLOYMENT.md](./DEPLOYMENT.md#mcp-的-oauth-授权).
 
 ![Agent access page: MCP endpoint, client config and prefix-scoped tokens](./docs/images/agents.png)
 

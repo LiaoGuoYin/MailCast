@@ -5,6 +5,8 @@ export interface Env extends WorkerBindings {
   EMAIL_FROM_ADDRESS?: string;
   /** Optional emergency forward target if D1 storage completely fails on inbound reception. */
   FALLBACK_EMAIL_ADDRESS?: string;
+  /** Optional Secret, 32 random bytes in base64, that makes Agent Tokens copyable. */
+  TOKEN_VAULT_KEY?: string;
 }
 
 export type AiProvider = 'none' | 'workers-ai' | 'openai';
@@ -164,6 +166,7 @@ export interface AgentTokenRow {
   kind: AgentTokenKind;
   token_hash: string;
   token_hint: string;
+  token_ciphertext: string;
   scopes: string;
   prefixes: string;
   allow_plus_tags: number;
@@ -184,6 +187,8 @@ export interface AgentTokenSummary {
   name: string;
   kind: AgentTokenKind;
   token_hint: string;
+  /** Whether the console can decrypt and copy this token again. */
+  copyable: boolean;
   scopes: AgentScope[];
   prefixes: string[];
   allow_plus_tags: boolean;

@@ -10,7 +10,9 @@ import { metaRoutes } from './api/meta';
 import { setupRoutes } from './api/setup';
 import { outboundRoutes } from './api/outbound';
 import { mcpAdminRoutes } from './api/mcp-admin';
+import { oauthConsentRoutes } from './api/oauth-consent';
 import { mcpRoutes } from './mcp/handler';
+import { oauthRoutes } from './oauth';
 import { handleScheduled } from './scheduled';
 import type { Env } from './types';
 
@@ -22,6 +24,8 @@ export const app = new Hono<AppBindings>();
 
 // MCP endpoint (outside /api/* so it uses its own stateless Agent Token auth and origin checks)
 app.route('/mcp', mcpRoutes);
+// OAuth protocol endpoints authenticate clients themselves and are called cross-origin.
+app.route('/', oauthRoutes);
 
 app.use('/api/*', async (c, next) => {
   c.header('Cache-Control', 'no-store');
@@ -48,6 +52,7 @@ api.use('*', authMiddleware);
 api.route('/emails', emailRoutes);
 api.route('/outbound', outboundRoutes);
 api.route('/rules', ruleRoutes);
+api.route('/settings/mcp/oauth', oauthConsentRoutes);
 api.route('/settings/mcp', mcpAdminRoutes);
 api.route('/settings', settingsRoutes);
 api.route('/logs', logRoutes);

@@ -33,5 +33,10 @@ binding = "AI"
 binding = "DB"
 migrations_dir = "migrations"
 
+# OAuth clients, codes and tokens for MCP connectors such as ChatGPT. Like D1,
+# no ID: Wrangler reuses the Worker's namespace or provisions one on deploy.
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+
 [triggers]
 crons = ["*/15 * * * *"]
