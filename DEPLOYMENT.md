@@ -59,6 +59,8 @@ pnpm run deploy -- --name mailcast-smoke
 
 `keep_vars = true` 会保留控制台中设置的变量；自定义域名在控制台管理，部署不会改动。
 
+首次部署自动创建 KV 或 D1 时，Wrangler 可能把资源 ID 写进 `wrangler.toml`。部署脚本会自动还原，因为这份模板由所有实例共用。
+
 ### 4. 用本地配置部署已有实例
 
 仓库中的 `wrangler.toml` 是所有实例共用的模板，不包含 Email Sending 等实例专属配置。实例需要模板以外的 binding（例如 `send_email`）时，在仓库根目录复制一份 `wrangler.<实例>.toml`（`.gitignore` 已排除 `wrangler.*.toml`），填入该实例的配置，再通过 `-c` 指定：
